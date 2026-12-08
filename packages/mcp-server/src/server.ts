@@ -53,11 +53,22 @@
  *                               Ingress proxy (172.30.32.2). Unset = any peer.
  */
 
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { consoleLogger, silentLogger } from '@aula-mcp/aula-auth';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { Hono, type MiddlewareHandler } from 'hono';
 import { streamSSE } from 'hono/streaming';
-import { AulaContext } from './aula-context.ts';
+import {
+  ACCOUNT_HEADER,
+  AccountHub,
+  AccountSelectionError,
+  accountAls,
+  listAccountIds,
+  migrateLegacyTokenStore,
+  resolveRequestAccount,
+} from './accounts.ts';
+import { mountAccountApi } from './accounts-api.ts';
 import { isMcpRequestAuthorized, resolveMcpToken } from './mcp-auth.ts';
 import { pickEvictableSession } from './session-evict.ts';
 import { createMcpApp, type McpApp } from './setup.ts';
@@ -97,11 +108,18 @@ if (httpTracer) {
   );
 }
 
-// One AulaContext for every session on both transports. A context owns the
-// token refresh (de-duplicated per context), the AulaClient and its caches;
-// one per session meant each session refreshed and cached on its own and
-// held its own token-file watcher.
-const aulaContext = new AulaContext({ logger, ...(httpTracer ? { tracer: httpTracer } : {}) });
+// One AulaContext per account id, shared by every MCP session that selects
+// that account. Different accounts do not share tokens, cookies, or caches.
+// Upstream's single shared context (#136) is what each account gets internally,
+// so two sessions for the same parent still refresh the token only once.
+const aulaRoot = process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
+await migrateLegacyTokenStore(aulaRoot);
+const accountHub = new AccountHub({
+  root: aulaRoot,
+  logger,
+  ...(httpTracer ? { tracer: httpTracer } : {}),
+});
+const aulaContext = accountHub.proxy();
 
 // Streamable HTTP transport.
 //
@@ -337,9 +355,11 @@ async function handleMcp(request: Request): Promise<Response> {
   }
 }
 
-app.post('/mcp', (c) => handleMcp(c.req.raw));
-app.get('/mcp', (c) => handleMcp(c.req.raw));
-app.delete('/mcp', (c) => handleMcp(c.req.raw));
+app.post('/mcp', (c) => inAccount(c.req.raw, () => handleMcp(c.req.raw)));
+app.get('/mcp', (c) => inAccount(c.req.raw, () => handleMcp(c.req.raw)));
+app.delete('/mcp', (c) => inAccount(c.req.raw, () => handleMcp(c.req.raw)));
+
+mountAccountApi(app, { root: aulaRoot, hub: accountHub, logger });
 
 // Legacy MCP SSE transport — for clients that haven't moved to Streamable HTTP
 // yet, notably Home Assistant's official `mcp` (client) integration. Each
@@ -475,7 +495,13 @@ app.post('/messages', async (c) => {
     return c.json({ error: 'invalid JSON body' }, 400);
   }
   session.lastActivityAt = Date.now();
-  session.transport.receive(body);
+  // Tool calls run inside receive(). The account has to be selected on this
+  // async context, not on the long-lived GET /sse, because each request can
+  // name a different parent.
+  const selected = await inAccount(c.req.raw, () => {
+    session.transport.receive(body);
+  });
+  if (selected instanceof Response) return selected;
   // The actual JSON-RPC response is delivered over the SSE channel; the POST
   // is just an inbound carrier, so 202 Accepted is the spec-correct ack.
   return c.body(null, 202);
@@ -484,7 +510,24 @@ app.post('/messages', async (c) => {
 // Keep the access token renewed in the background so an idle server doesn't
 // let the refresh_token chain go stale. Opt out with AULA_MCP_KEEPALIVE=0.
 if (process.env.AULA_MCP_KEEPALIVE !== '0') {
-  startTokenKeepAlive({ context: aulaContext, logger });
+  startTokenKeepAlive({
+    context: {
+      async refreshIfExpiringWithin(seconds: number) {
+        let renewed = false;
+        for (const id of await listAccountIds(aulaRoot)) {
+          const ctx = accountHub.contextFor(id);
+          try {
+            if (await ctx.refreshIfExpiringWithin(seconds)) renewed = true;
+            accountHub.noteRefreshResult(id, undefined);
+          } catch (err) {
+            accountHub.noteRefreshResult(id, err);
+          }
+        }
+        return renewed;
+      },
+    },
+    logger,
+  });
 }
 
 if (!MCP_TOKEN && !['127.0.0.1', '::1', 'localhost'].includes(HOST)) {
@@ -519,7 +562,10 @@ if (INGRESS_PORT_RAW) {
     process.stderr.write(`AULA_MCP_INGRESS_PORT="${INGRESS_PORT_RAW}" is not a valid port.\n`);
     process.exit(2);
   }
-  const setupApp = createSetupApp({ logger });
+  const setupApp = createSetupApp({
+    logger,
+    onSessionReplaced: () => accountHub.dispose('default'),
+  });
   // The setup UI can log out or replace the stored Aula session, so only the
   // Ingress proxy should reach it. Other add-on containers on the Supervisor
   // network can connect to 8099 directly, bypassing HA's login. The add-on sets
@@ -589,6 +635,24 @@ process.on('SIGTERM', shutdown);
  * understand the implications (e.g. fronted by an authenticated reverse
  * proxy).
  */
+function accountSelectionResponse(message: string): Response {
+  return Response.json(
+    { jsonrpc: '2.0', error: { code: -32002, message }, id: null },
+    { status: 400 },
+  );
+}
+
+/** Run `fn` with the account this request selected. MCP tool calls read it. */
+async function inAccount<T>(request: Request, fn: () => T | Promise<T>): Promise<T | Response> {
+  try {
+    const id = await resolveRequestAccount(aulaRoot, request.headers.get(ACCOUNT_HEADER));
+    return await accountAls.run(id, fn);
+  } catch (err) {
+    if (err instanceof AccountSelectionError) return accountSelectionResponse(err.message);
+    throw err;
+  }
+}
+
 function assertSafeBindAddress(host: string): void {
   if (process.env.AULA_MCP_ALLOW_REMOTE === '1') return;
   const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';

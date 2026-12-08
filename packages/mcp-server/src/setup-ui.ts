@@ -20,58 +20,30 @@
  * The same `AulaLoginClient` the CLI uses runs in the addon — no duplication
  * of MitID logic. We just translate its callbacks into SSE events.
  *
- * Routes are stateful per login session: `loginSessions` holds the SSE
- * writer, the in-flight selectIdentity resolver, and the abort signal. A
- * single user (single household) is the design point; concurrent logins
- * aren't useful and aren't supported.
+ * Login routes live in `login-routes.ts` and are shared with the account API.
+ * This UI always uses the `default` account (the migrated single login).
+ * Other parents log in through the bearer-authenticated account API.
  */
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-  AulaHttpClient,
-  AulaLoginClient,
   EncryptedFileTokenStore,
-  type IdentityOption,
   type Logger,
-  type StoredTokenRecord,
   silentLogger,
   type TokenStore,
 } from '@aula-mcp/aula-auth';
 import { Hono } from 'hono';
-import { type SSEStreamingApi, streamSSE } from 'hono/streaming';
-import QRCode from 'qrcode';
-
-/** Max time we'll hold a login session waiting on the user to pick their
- *  MitID identity after the picker is shown. After this the login rejects
- *  with a timeout so the session entry gets cleaned up instead of leaking. */
-const IDENTITY_PICK_TIMEOUT_MS = 5 * 60 * 1000;
+import { accountDir, DEFAULT_ACCOUNT_ID } from './accounts.ts';
+import { mountMitidLogin } from './login-routes.ts';
 
 export interface SetupAppOptions {
   logger?: Logger;
   /** Override the token store (tests). Production uses the addon's
-   *  EncryptedFileTokenStore under `AULA_MCP_DIR`. */
+   *  encrypted file for the `default` account under `AULA_MCP_DIR`. */
   store?: TokenStore;
-}
-
-interface LoginSession {
-  sessionId: string;
-  username: string;
-  stream?: SSEStreamingApi;
-  /** Resolver waiting on user identity choice; null when no pending pick. */
-  pendingIdentity: ((index: number) => void) | null;
-  /** Queue of events that arrived before the stream was attached. */
-  bufferedEvents: Array<{ event: string; data: string }>;
-  abort: AbortController;
-  /** Set when the login resolves (success or error). The terminal event has
-   *  already been sent via `emit()` — this is just a flag so a late-attaching
-   *  SSE stream can replay it on connect. */
-  terminal?: { event: 'success' | 'error'; data: string };
-  /** Resolves when runLogin has finished (after the terminal event has been
-   *  emitted). The SSE route handler awaits this instead of polling. */
-  done: Promise<void>;
-  /** Called by runLogin after the terminal event lands. */
-  signalDone: () => void;
+  /** Drop the cached Aula context after login or logout replaces the session. */
+  onSessionReplaced?: () => void;
 }
 
 const ICON_SVG = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M12 3 1 9l11 6 9-4.91V17h2V9z"/></svg>`;
@@ -79,7 +51,6 @@ const ICON_SVG = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentC
 export function createSetupApp(options: SetupAppOptions = {}): Hono {
   const logger = options.logger ?? silentLogger;
   const store = options.store ?? defaultAddonStore();
-  const loginSessions = new Map<string, LoginSession>();
 
   const app = new Hono();
 
@@ -99,225 +70,25 @@ export function createSetupApp(options: SetupAppOptions = {}): Hono {
     });
   });
 
-  app.post('/login/start', async (c) => {
-    let body: { username?: string };
-    try {
-      body = (await c.req.json()) as { username?: string };
-    } catch {
-      return c.json({ error: 'invalid JSON body' }, 400);
-    }
-    const username = (body.username ?? '').trim();
-    if (!username) return c.json({ error: 'username is required' }, 400);
-
-    const sessionId = crypto.randomUUID();
-    let signalDone!: () => void;
-    const done = new Promise<void>((resolve) => {
-      signalDone = resolve;
-    });
-    const session: LoginSession = {
-      sessionId,
-      username,
-      pendingIdentity: null,
-      bufferedEvents: [],
-      abort: new AbortController(),
-      done,
-      signalDone,
-    };
-    loginSessions.set(sessionId, session);
-
-    // Fire the login in the background; the route returns the sessionId
-    // immediately so the browser can subscribe to /login/events.
-    runLogin(session, store, logger).catch((err) => {
-      logger.error('setup.login.unexpected_error', { error: (err as Error).message });
-    });
-
-    return c.json({ sessionId });
-  });
-
-  app.get('/login/events', (c) => {
-    const sessionId = c.req.query('sessionId');
-    if (!sessionId) return c.json({ error: 'missing sessionId' }, 400);
-    const session = loginSessions.get(sessionId);
-    if (!session) return c.json({ error: 'unknown sessionId' }, 404);
-
-    return streamSSE(c, async (stream) => {
-      session.stream = stream;
-
-      // Drain any events buffered before the stream attached.
-      for (const ev of session.bufferedEvents) {
-        await stream.writeSSE(ev);
-      }
-      session.bufferedEvents.length = 0;
-
-      // Hold the stream open until either the user disconnects or runLogin
-      // finishes. runLogin emits its terminal event via `emit()` (which now
-      // writes to this attached stream); we just need to wait for it to
-      // signal completion via `session.done`.
-      const aborted = new Promise<'aborted'>((resolve) => {
-        stream.onAbort(() => {
-          session.abort.abort();
-          resolve('aborted');
-        });
-      });
-      const finished = session.done.then(() => 'finished' as const);
-
-      await Promise.race([aborted, finished]);
-      loginSessions.delete(sessionId);
-    });
-  });
-
-  app.post('/login/identity', async (c) => {
-    const sessionId = c.req.query('sessionId');
-    if (!sessionId) return c.json({ error: 'missing sessionId' }, 400);
-    const session = loginSessions.get(sessionId);
-    if (!session) return c.json({ error: 'unknown sessionId' }, 404);
-    if (!session.pendingIdentity) return c.json({ error: 'no pending identity choice' }, 409);
-    let body: { index?: number };
-    try {
-      body = (await c.req.json()) as { index?: number };
-    } catch {
-      return c.json({ error: 'invalid JSON body' }, 400);
-    }
-    const index = Number(body.index);
-    // MitID identity indices are 1-based — `0` is treated as "no identity
-    // selected" by the rest of the auth pipeline, so refuse it explicitly.
-    if (!Number.isInteger(index) || index < 1) {
-      return c.json({ error: 'index must be a positive integer' }, 400);
-    }
-    session.pendingIdentity(index);
-    session.pendingIdentity = null;
-    return c.body(null, 202);
+  mountMitidLogin(app, {
+    logger,
+    storeFor: () => store,
+    accountIdFor: () => DEFAULT_ACCOUNT_ID,
+    onStored: () => options.onSessionReplaced?.(),
   });
 
   app.post('/logout', async (c) => {
     await store.clear();
+    options.onSessionReplaced?.();
     return c.json({ ok: true });
   });
 
   return app;
 }
 
-async function runLogin(session: LoginSession, store: TokenStore, logger: Logger): Promise<void> {
-  const http = new AulaHttpClient({ logger });
-  const client = new AulaLoginClient({ http, logger });
-  let lastQrCount = -1;
-  let identityName: string | undefined;
-  let identityIndex: number | undefined;
-
-  const emit = async (event: string, data: unknown): Promise<void> => {
-    const payload = { event, data: JSON.stringify(data) };
-    if (session.stream && !session.stream.aborted) {
-      try {
-        await session.stream.writeSSE(payload);
-        return;
-      } catch (err) {
-        logger.error('setup.login.sse_write_error', { error: (err as Error).message });
-      }
-    }
-    session.bufferedEvents.push(payload);
-  };
-
-  try {
-    const tokens = await client.login({
-      username: session.username,
-      method: 'APP',
-      signal: session.abort.signal,
-      selectIdentity: async (options: IdentityOption[]) => {
-        await emit('identity', {
-          options: options.map((o) => ({ index: o.index, name: o.name })),
-        });
-        // Wait for the user to POST /login/identity, with two escape hatches:
-        // (a) the request abort (browser closes the SSE stream) and
-        // (b) a hard timeout so a user who walks away doesn't leak the
-        //     session entry forever.
-        const choice = await new Promise<number>((resolve, reject) => {
-          let settled = false;
-          const settle = (fn: () => void): void => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            session.abort.signal.removeEventListener('abort', onAbort);
-            fn();
-          };
-          session.pendingIdentity = (idx) => settle(() => resolve(idx));
-          const onAbort = (): void => settle(() => reject(new Error('aborted')));
-          session.abort.signal.addEventListener('abort', onAbort, { once: true });
-          const timer = setTimeout(
-            () => settle(() => reject(new Error('identity selection timed out'))),
-            IDENTITY_PICK_TIMEOUT_MS,
-          );
-        });
-        session.pendingIdentity = null;
-        identityIndex = choice;
-        identityName = options.find((o) => o.index === choice)?.name;
-        await emit('identity-selected', { index: choice, name: identityName ?? null });
-        return choice;
-      },
-      appCallbacks: {
-        onOtp: async (otp) => {
-          await emit('otp', { code: otp });
-        },
-        onQr: async ({ qr1Json, qr2Json, updateCount }) => {
-          if (updateCount === lastQrCount) return;
-          lastQrCount = updateCount;
-          const [svg1, svg2] = await Promise.all([
-            QRCode.toString(qr1Json, { type: 'svg', errorCorrectionLevel: 'M', margin: 1 }),
-            QRCode.toString(qr2Json, { type: 'svg', errorCorrectionLevel: 'M', margin: 1 }),
-          ]);
-          await emit('qr', { svg1, svg2, refreshCount: updateCount });
-        },
-        onVerified: async () => {
-          await emit('verified', {});
-        },
-      },
-    });
-
-    const now = Math.floor(Date.now() / 1000);
-    const record: StoredTokenRecord = {
-      version: 1,
-      username: session.username,
-      tokens,
-      saved_at: now,
-      ...(identityIndex !== undefined ? { identityIndex } : {}),
-      ...(identityName ? { identityName } : {}),
-    };
-    await store.save(record);
-
-    const terminal = {
-      event: 'success' as const,
-      data: JSON.stringify({
-        identityName: identityName ?? null,
-        expiresInSec: Math.max(0, tokens.expires_at - now),
-      }),
-    };
-    session.terminal = terminal;
-    await emit('success', JSON.parse(terminal.data));
-    logger.info('setup.login.success', { username: session.username });
-  } catch (err) {
-    const error = err as Error;
-    const terminal = {
-      event: 'error' as const,
-      data: JSON.stringify({ message: error.message, name: error.name ?? 'Error' }),
-    };
-    session.terminal = terminal;
-    await emit('error', JSON.parse(terminal.data));
-    logger.error('setup.login.failed', {
-      username: session.username,
-      name: error.name,
-      message: error.message,
-    });
-  } finally {
-    // Always signal — the SSE route handler waits on this to clean up the
-    // session entry. Without this, an unexpected throw could leak the entry
-    // until process restart.
-    session.signalDone();
-  }
-}
-
 function defaultAddonStore(): TokenStore {
-  // Honour AULA_MCP_DIR when set (the add-on's run.sh exports it), and
-  // otherwise fall back to ~/.config/aula-mcp.
-  const dir = process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
+  const root = process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
+  const dir = accountDir(root, DEFAULT_ACCOUNT_ID);
   return new EncryptedFileTokenStore({
     filePath: join(dir, 'tokens.json'),
     keyFilePath: join(dir, '.key'),
@@ -334,7 +105,8 @@ function escapeHtml(value: string): string {
 
 /** Directory the login UI tells the user tokens are written to. */
 function tokenStoreLabel(): string {
-  return process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
+  const root = process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
+  return accountDir(root, DEFAULT_ACCOUNT_ID);
 }
 
 function renderSetupPage(): string {

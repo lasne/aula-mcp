@@ -24,6 +24,20 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ab, bb);
 }
 
+/**
+ * Bearer header only. Account-management routes use this and do not accept
+ * `?token=`, so the secret is not written into access logs as a query string.
+ * A missing expected token is a failure: those routes are never open.
+ */
+export function bearerTokenMatches(request: Request, expected: string | undefined): boolean {
+  if (!expected) return false;
+  const header = request.headers.get('authorization');
+  if (!header) return false;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (!match?.[1]) return false;
+  return safeEqual(match[1].trim(), expected);
+}
+
 /** True when the request carries the expected token (or auth is disabled). */
 export function isMcpRequestAuthorized(request: Request, expected: string | undefined): boolean {
   if (!expected) return true;

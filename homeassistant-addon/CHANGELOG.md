@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.0-lasne.2
+
+- Each parent can have their own MitID login. Tokens live in `/data/aula-mcp/accounts/<id>/` (still AES-256-GCM). A `tokens.json` left at `/data/aula-mcp/` is moved to `accounts/default` on startup, once, and is not copied back after logout.
+- Account login, status, logout and delete are on port 7878 and require `Authorization: Bearer <mcp_token>`. The header `X-Aula-Account` picks the account for an MCP call. With only one account the header can be omitted; with two or more it is required.
+- Sessions for different accounts do not share cookies or token refresh. The sidebar UI still logs into the `default` account.
+
 ## 1.9.0-lasne.1
 
 - Merge upstream [v1.9.0](https://github.com/Casperjuel/aula-mcp/releases/tag/v1.9.0) and bump the add-on so Home Assistant offers an update.
