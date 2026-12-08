@@ -89,6 +89,12 @@ In the add-on's Configuration tab:
 
 Start the add-on. Check the log — should see `aula-mcp listening on http://0.0.0.0:7878/mcp`.
 
+## More than one parent
+
+Each parent has their own MitID login under `/data/aula-mcp/accounts/<id>/`. A `tokens.json` already in `/data/aula-mcp/` is moved to `accounts/default` on startup and is not copied back after logout.
+
+The account API is on port 7878 and requires `Authorization: Bearer <mcp_token>` (not `?token=`). `GET /accounts`, `POST /accounts/<id>/login/start`, `GET …/login/events` (SSE), `POST …/login/identity`, `GET …/status` (`ok` / `login_needed` / `expired` and `identity_name`), `POST …/logout`, `DELETE /accounts/<id>`. MCP calls send `X-Aula-Account`. The header is optional while only one account exists and required after the second. The sidebar UI logs into `default` only. Different accounts do not share cookies. Children (UNI-login) are not supported.
+
 ## Connect HA's MCP client
 
 1. Settings → Devices & Services → Add Integration → **Model Context Protocol**.

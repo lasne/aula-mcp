@@ -144,6 +144,27 @@ skriver direkte til `/data` og overskriver den importerede session.
 
 ---
 
+## Flere forældre
+
+Hver forælder har sit eget MitID-login. Børn er ikke med (UNI-login er ikke understøttet). En `tokens.json` der allerede ligger i `/data/aula-mcp/` flyttes til `accounts/default` når add-on'en starter. Den kopieres ikke tilbage efter logout.
+
+Fam (eller en anden betroet backend) taler med port 7878 og sender `Authorization: Bearer <mcp_token>`. Uden `mcp_token` svarer konto-ruterne 401. Query-parameteren `?token=` gælder ikke her.
+
+| Kald | Formål |
+| --- | --- |
+| `POST /accounts/lasse/login/start` | `{ "username" }` — starter MitID. Svaret har `sessionId`. |
+| `GET /accounts/lasse/login/events?sessionId=…` | SSE: `qr`, `otp`, `identity`, `success`, `error`. |
+| `POST /accounts/lasse/login/identity?sessionId=…` | `{ "index" }` når MitID viser flere identiteter. |
+| `GET /accounts/lasse/status` | `ok`, `login_needed` eller `expired`, plus `identity_name`. |
+| `POST /accounts/lasse/logout` | Sletter tokens. Kontoen findes stadig. |
+| `DELETE /accounts/lasse` | Fjerner kontoen. |
+
+MCP-kald vælger forælder med headeren `X-Aula-Account: lasse`. Mens der kun findes én konto, må headeren udelades. Så snart der er to, er den påkrævet — også fra HA's MCP-klient. Sidebar-login logger kun ind på `default`.
+
+De to konti deler ikke cookies eller token-refresh. Beskeder fra den ene forælder kan ikke læses via den andens session.
+
+---
+
 ## Tilslut HA's MCP-klient integration
 
 HA's officielle [`mcp` (client) integration](https://www.home-assistant.io/integrations/mcp/)

@@ -38,8 +38,26 @@ These files are kept on conflict (`git checkout --ours`): `FORK.md`, the add-on 
 - A clean result is opened as a pull request. The workflow runs typecheck, lint, and tests, then merges with a **merge commit** when they pass. A push from the workflow token does not start the separate CI workflow.
 - The add-on tests refuse a tree that drops the fork slug, points `AULA_MCP_DIR` at `/config/aula-mcp`, exports `AULA_MCP_WRITE`, or drifts from `apply-fork.ts`. A sync that fails those tests is left open.
 
+## More than one Aula login
+
+Tokens for each parent live in `accounts/<account_id>/` under `AULA_MCP_DIR` (`/data/aula-mcp` in the add-on). The id is lowercase (`lasse`, `maria`). A bundle that is still a single `tokens.json` in the root of that directory is moved to `accounts/default` the first time the process starts, together with `.key`, `cookies.json` and `transcripts`. The move does not run again once any account directory exists.
+
+MCP calls choose the account with the header `X-Aula-Account`. Zero or one account and no header keeps the old behaviour (that account, or `default`). Two or more accounts and no header is an error. The account is chosen per request. Sessions for different accounts do not share an `AulaContext`: each has its own token file, cookie jar, caches and refresh. Two sessions for the *same* account still share that account's context, which is upstream [#136](https://github.com/Casperjuel/aula-mcp/pull/136) inside one login.
+
+The account API is on the MCP port, not only on Ingress:
+
+- `GET /accounts`
+- `POST /accounts/:id/login/start` with `{ "username" }`
+- `GET /accounts/:id/login/events?sessionId=…` (SSE: `qr`, `otp`, `identity`, `success`, `error`)
+- `POST /accounts/:id/login/identity?sessionId=…` with `{ "index" }`
+- `GET /accounts/:id/status` — `ok`, `login_needed` or `expired`, plus `identity_name`
+- `POST /accounts/:id/logout`
+- `DELETE /accounts/:id`
+
+Every one of those requires `Authorization: Bearer <AULA_MCP_TOKEN>`. A query-string token is not accepted. If `mcp_token` is empty they answer 401. The Ingress UI on port 8099 still logs into `default` only, behind Home Assistant.
+
+`expired` means the stored refresh was rejected (or there is no refresh token). A normal access-token expiry stays `ok`; the server renews it. Status does not include the MitID username. Logs from these routes do not include tokens, usernames, or message bodies.
+
 ## More than one MCP client
 
-Upstream accepts concurrent MCP sessions. Each Streamable HTTP client has its own transport, keyed by `Mcp-Session-Id`, with a cap of 16 and a 5 minute idle sweep. When the cap is full, the least recently active idle session is evicted. Legacy `/sse` sessions are separate and capped the same way. Home Assistant's MCP integration uses `/sse`. A second client can call `http://<home-assistant>:7878/mcp` at the same time.
-
-Those sessions share one `AulaContext` ([#136](https://github.com/Casperjuel/aula-mcp/pull/136)). Token refresh is de-duplicated, and there is one watcher on the token file. That is safe for one Aula login. It is the wrong shape for two logins: a second account must not see the first account's tokens, cookies, or cached profile. `AULA_MCP_TOKEN` is a shared secret for the HTTP port, not a per-user login.
+Upstream accepts concurrent MCP sessions. Each Streamable HTTP client has its own transport, keyed by `Mcp-Session-Id`, with a cap of 16 and a 5 minute idle sweep. When the cap is full, the least recently active idle session is evicted. Legacy `/sse` sessions are separate and capped the same way. Home Assistant's MCP integration uses `/sse`. A second client can call `http://<home-assistant>:7878/mcp` at the same time. `AULA_MCP_TOKEN` is a shared secret for the port, not a per-parent login — the account header is what separates parents.

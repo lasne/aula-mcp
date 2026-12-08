@@ -28,23 +28,10 @@ import {
   gateNotifications,
   isSensitiveThread,
   redactSensitiveThread,
-  SensitiveThreadMemory,
   sensitiveAllowed,
+  sensitiveMemoryFor,
   sensitiveWithheld,
 } from './sensitive-gate.ts';
-
-/** One memory of sensitive thread ids per AulaContext, so every session that
- *  shares a login also shares what it has learned about which threads are
- *  sensitive. */
-const sensitiveMemories = new WeakMap<object, SensitiveThreadMemory>();
-function sensitiveMemoryFor(context: object): SensitiveThreadMemory {
-  let memory = sensitiveMemories.get(context);
-  if (!memory) {
-    memory = new SensitiveThreadMemory();
-    sensitiveMemories.set(context, memory);
-  }
-  return memory;
-}
 
 /** How many thread-list pages (20 each) get_thread / get_attachment search for
  *  a thread's row before trusting the thread payload alone. */

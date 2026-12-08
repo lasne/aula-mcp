@@ -92,6 +92,43 @@ export function redactSensitiveThread(thread: Row): Row {
  * both the list row and the thread payload, but a tool only ever sees one of
  * them per call; remembering ids lets each tool honour what another one saw.
  */
+const sensitiveMemories = new WeakMap<object, SensitiveThreadMemory>();
+
+/** A context that keeps one sensitive-thread memory per Aula login. */
+export interface SensitiveMemoryHost {
+  sensitiveMemoryKey?: () => object;
+}
+
+/**
+ * Memory of sensitive thread ids for this context. One object shares one
+ * memory, which is what a single shared login wants. A host that implements
+ * `sensitiveMemoryKey` gets a separate memory per key, so two accounts on
+ * one MCP server do not learn each other's thread ids.
+ */
+export function sensitiveMemoryFor(context: object): SensitiveThreadMemory {
+  const keyFn = (context as SensitiveMemoryHost).sensitiveMemoryKey;
+  if (typeof keyFn === 'function') {
+    return new Proxy({} as SensitiveThreadMemory, {
+      get(_target, prop) {
+        const key = keyFn();
+        let memory = sensitiveMemories.get(key);
+        if (!memory) {
+          memory = new SensitiveThreadMemory();
+          sensitiveMemories.set(key, memory);
+        }
+        const value: unknown = Reflect.get(memory, prop, memory);
+        return typeof value === 'function' ? value.bind(memory) : value;
+      },
+    });
+  }
+  let memory = sensitiveMemories.get(context);
+  if (!memory) {
+    memory = new SensitiveThreadMemory();
+    sensitiveMemories.set(context, memory);
+  }
+  return memory;
+}
+
 export class SensitiveThreadMemory {
   private readonly ids = new Set<number>();
   private readonly listed = new Set<number>();
