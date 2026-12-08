@@ -1,7 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import type { AulaTokens } from '@aula-mcp/aula-auth';
 import { AulaClient } from './aula-client.ts';
-import { AulaApiError, AulaApiVersionError, AulaStepUpRequiredError } from './errors.ts';
+import {
+  type AulaNotification,
+  isKnownNotification,
+  KNOWN_NOTIFICATION_EVENT_TYPES,
+  type KnownNotification,
+} from './aula-types.ts';
+import {
+  AulaApiError,
+  AulaApiVersionError,
+  AulaClientError,
+  AulaStepUpRequiredError,
+} from './errors.ts';
 import { FakeHttp } from './test-helpers.ts';
 
 const TOKENS: AulaTokens = {
@@ -206,6 +217,81 @@ describe('AulaClient API method wrappers', () => {
       expect(http.requested.indexOf(post)).toBeGreaterThan(bootstrapIdx);
     }
   });
+
+  test('a messaging GET bootstraps the profile context first, once per client', async () => {
+    // A plain read-only client (#109) 403s on messaging reads unless the
+    // context is set; the bootstrap must precede the read and not repeat.
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) }, // probe
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
+      { status: 200, body: envelope({ threads: [] }) },
+      { status: 200, body: envelope({ threads: [] }) },
+    );
+    const c = makeClient(http);
+    await c.getThreads();
+    await c.getThreads();
+    expect(http.requested.map((r) => new URL(r.url).searchParams.get('method'))).toEqual([
+      'profiles.getProfilesByLogin',
+      'profiles.getProfileContext',
+      'messaging.getThreads',
+      'messaging.getThreads',
+    ]);
+  });
+
+  test('a new client (token refresh) bootstraps again before its first messaging GET', async () => {
+    // The context is activated per access token, so a client rebuilt after a
+    // refresh must not inherit the previous one's bootstrap.
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) }, // probe, client 1
+      { status: 200, body: envelope({}) }, // bootstrap, client 1
+      { status: 200, body: envelope({ threads: [] }) },
+      { status: 200, body: envelope({ profiles: [] }) }, // probe, client 2
+      { status: 200, body: envelope({}) }, // bootstrap, client 2
+      { status: 200, body: envelope({ threads: [] }) },
+    );
+    await makeClient(http).getThreads();
+    await makeClient(http).getThreads();
+    const contextCalls = http.requested.filter((r) =>
+      r.url.includes('method=profiles.getProfileContext'),
+    );
+    expect(contextCalls.length).toBe(2);
+    expect(http.requested.at(-1)?.url).toContain('method=messaging.getThreads');
+  });
+
+  test('profiles.* and widget-token GETs do not wait on the bootstrap', async () => {
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) }, // probe
+      { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope('WIDGET_TOKEN') },
+    );
+    const c = makeClient(http);
+    await c.getProfilesByLogin();
+    await c.getWidgetToken('0001');
+    const contextCalls = http.requested.filter((r) =>
+      r.url.includes('method=profiles.getProfileContext'),
+    );
+    expect(contextCalls.length).toBe(0);
+  });
+
+  test('getMessagesForThread bootstraps the profile context before its GET', async () => {
+    // It builds its own request (custom 403 handling), so it does not go
+    // through getJsonRaw and has to ask for the bootstrap itself.
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) }, // probe
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
+      { status: 200, body: envelope({ messages: [] }) },
+    );
+    await makeClient(http).getMessagesForThread(1);
+    expect(http.requested.map((r) => new URL(r.url).searchParams.get('method'))).toEqual([
+      'profiles.getProfilesByLogin',
+      'profiles.getProfileContext',
+      'messaging.getMessagesForThread',
+    ]);
+  });
 });
 
 describe('AulaClient envelope handling', () => {
@@ -306,6 +392,7 @@ describe('AulaClient.getMessagesForThread step-up', () => {
     http.enqueue(
       // version probe: profiles.getProfilesByLogin at v22 OK
       { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
       // actual fetch: envelope code 403 = sensitive thread
       {
         status: 200,
@@ -323,6 +410,7 @@ describe('AulaClient.getMessagesForThread step-up', () => {
     http.enqueue(
       // version probe: profiles.getProfilesByLogin at v22 OK
       { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
       // actual fetch
       {
         status: 200,
@@ -345,6 +433,7 @@ describe('AulaClient.getThreadsPage', () => {
     http.enqueue(
       // version probe: profiles.getProfilesByLogin at v22 OK
       { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
       {
         status: 200,
         body: envelope({ threads: [{ id: 1, read: false }], page: 0, moreMessagesExist: true }),
@@ -361,6 +450,7 @@ describe('AulaClient.getThreadsPage', () => {
     const http = new FakeHttp();
     http.enqueue(
       { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
       { status: 200, body: envelope({ threads: [] }) },
     );
     const c = makeClient(http);
@@ -374,6 +464,7 @@ describe('AulaClient.getThreadsPage', () => {
     const http = new FakeHttp();
     http.enqueue(
       { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
       { status: 200, body: envelope({ threads: [{ id: 1 }, { id: 2 }], moreMessagesExist: true }) },
     );
     const c = makeClient(http);
@@ -559,6 +650,7 @@ describe('AulaClient.getPosts', () => {
   test('scopes the feed to parent=profile and institutionProfileIds[]', async () => {
     const http = new FakeHttp();
     http.enqueue({ status: 200, body: envelope({ profiles: [] }) }); // version probe
+    http.enqueue({ status: 200, body: envelope({}) }); // profile-context bootstrap
     http.enqueue({ status: 200, body: envelope({ posts: [], moreMessagesExist: false }) });
     const c = makeClient(http);
 
@@ -578,6 +670,7 @@ describe('AulaClient.getPosts', () => {
   test('isUnread defaults to false and follows onlyUnread when set', async () => {
     const http = new FakeHttp();
     http.enqueue({ status: 200, body: envelope({ profiles: [] }) });
+    http.enqueue({ status: 200, body: envelope({}) }); // profile-context bootstrap
     http.enqueue({ status: 200, body: envelope({ posts: [] }) });
     http.enqueue({ status: 200, body: envelope({ posts: [] }) });
     const c = makeClient(http);
@@ -587,5 +680,249 @@ describe('AulaClient.getPosts', () => {
 
     await c.getPosts({ institutionProfileIds: [1], onlyUnread: true });
     expect(http.requested.at(-1)?.url).toContain('isUnread=true');
+  });
+});
+
+describe('AulaClient.getNotifications', () => {
+  // Synthetic: shaped like responses observed live, but every id, title and
+  // timestamp is made up so no real family or school data lives in the repo.
+  const base = {
+    institutionProfileId: 1001,
+    institutionCode: '000000',
+    notificationType: 'Badge',
+    expires: '2030-01-03T08:00:00+00:00',
+    triggered: '2030-01-01T08:00:00+00:00',
+    relatedChildInstitutionProfileId: null,
+  };
+  const postShared = {
+    ...base,
+    notificationId: 'PostSharedWithMe:2001:Badge',
+    notificationEventType: 'PostSharedWithMe',
+    notificationArea: 'Posts',
+    postId: 2001,
+    postTitle: 'Example post',
+    groupId: null,
+    groupName: null,
+  } satisfies KnownNotification;
+  const newMedia = {
+    ...base,
+    notificationId: 'NewMedia:3001:Badge',
+    notificationEventType: 'NewMedia',
+    notificationArea: 'Album',
+    mediaId: 3001,
+    albumId: 3002,
+    relatedChildName: null,
+  } satisfies KnownNotification;
+  const unseen = {
+    ...base,
+    notificationId: 'SomethingNew:5001:Badge',
+    notificationEventType: 'SomethingNew',
+    notificationArea: 'Elsewhere',
+    someNewField: 'kept',
+  } satisfies AulaNotification;
+
+  async function fetchAll(): Promise<{ out: AulaNotification[]; url: string }> {
+    const http = new FakeHttp();
+    http.enqueue({ status: 200, body: envelope({ profiles: [] }) }); // version probe
+    http.enqueue({ status: 200, body: envelope({}) }); // profile-context bootstrap
+    http.enqueue({ status: 200, body: envelope([postShared, newMedia, unseen]) });
+    const out = await makeClient(http).getNotifications();
+    return { out, url: http.requested.at(-1)?.url ?? '' };
+  }
+
+  test('returns the bare array Aula answers with', async () => {
+    const { out, url } = await fetchAll();
+    expect(url).toContain('method=notifications.getNotificationsForActiveProfile');
+    expect(out).toHaveLength(3);
+  });
+
+  test('isKnownNotification narrows to the typed shapes and rejects unseen types', async () => {
+    const { out } = await fetchAll();
+    const [a, b, c] = out as [AulaNotification, AulaNotification, AulaNotification];
+    expect([a, b, c].map(isKnownNotification)).toEqual([true, true, false]);
+
+    // After the guard the discriminant is exhaustive; `never` makes a new
+    // union member without a branch here a compile error.
+    const describeKnown = (n: KnownNotification): number => {
+      switch (n.notificationEventType) {
+        case 'PostSharedWithMe':
+          return n.postId;
+        case 'NewMedia':
+          return n.mediaId;
+        default: {
+          const unreachable: never = n;
+          return unreachable;
+        }
+      }
+    };
+    expect([a, b].map((n) => (isKnownNotification(n) ? describeKnown(n) : -1))).toEqual([
+      2001, 3001,
+    ]);
+  });
+
+  test('an unseen event type keeps its extra fields', async () => {
+    const { out } = await fetchAll();
+    const last = out[2];
+    expect(last && !isKnownNotification(last) ? last.someNewField : undefined).toBe('kept');
+  });
+
+  test('KNOWN_NOTIFICATION_EVENT_TYPES lists every KnownNotification member', () => {
+    // The Record forces a key per union member at compile time; comparing it
+    // to the runtime tuple catches the guard's list falling behind.
+    const covered: Record<KnownNotification['notificationEventType'], true> = {
+      PostSharedWithMe: true,
+      NewMedia: true,
+    };
+    const listed: string[] = [...KNOWN_NOTIFICATION_EVENT_TYPES];
+    expect(listed.sort()).toEqual(Object.keys(covered).sort());
+  });
+});
+
+describe('AulaClient.getFamilyInstitutionProfileIds', () => {
+  const guardian = (id: number) => ({ institutionProfile: { id, role: 'guardian' } });
+  const child = (id: number) => ({ institutionProfile: { id, role: 'child' } });
+
+  function clientWithConsents(entries: unknown) {
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) }, // version probe
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
+      { status: 200, body: envelope(entries) },
+    );
+    return { http, client: makeClient(http) };
+  }
+
+  test('returns guardians first, then children, without duplicates', async () => {
+    const { client } = clientWithConsents([
+      child(2001),
+      guardian(1001),
+      child(2002),
+      child(2001),
+      guardian(1002),
+    ]);
+    await expect(client.getFamilyInstitutionProfileIds()).resolves.toEqual([
+      1001, 1002, 2001, 2002,
+    ]);
+  });
+
+  test('activates the profile context first and asks for already-answered consents too', async () => {
+    const { http, client } = clientWithConsents([guardian(1001)]);
+    await client.getFamilyInstitutionProfileIds();
+    expect(http.requested.map((r) => new URL(r.url).searchParams.get('method'))).toEqual([
+      'profiles.getProfilesByLogin',
+      'profiles.getProfileContext',
+      'consents.getConsentResponses',
+    ]);
+    // Without this Aula only lists consents still waiting for an answer, which
+    // would drop every child that has already been consented.
+    expect(http.requested.at(-1)?.url).toContain('returnOnlyPendingConsentResponses=false');
+  });
+
+  test('skips entries that carry no id', async () => {
+    const { client } = clientWithConsents([
+      guardian(1001),
+      { institutionProfile: { role: 'child' } },
+      {},
+      child(2001),
+    ]);
+    await expect(client.getFamilyInstitutionProfileIds()).resolves.toEqual([1001, 2001]);
+  });
+
+  test('throws when the consent list holds no guardian to authorize the call', async () => {
+    const { client } = clientWithConsents([child(2001)]);
+    await expect(client.getFamilyInstitutionProfileIds()).rejects.toBeInstanceOf(AulaClientError);
+  });
+});
+
+describe('AulaClient web links', () => {
+  test('threads carry a webUrl built from their id', async () => {
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) }, // version probe
+      { status: 200, body: envelope({}) }, // profile-context bootstrap
+      {
+        status: 200,
+        body: envelope({
+          threads: [
+            { id: 1001, read: false },
+            { id: 1002, read: true },
+          ],
+        }),
+      },
+    );
+    const { threads } = await makeClient(http).getThreadsPage();
+    expect(threads.map((t) => t.webUrl)).toEqual([
+      'https://www.aula.dk/portal/#/beskeder/1001',
+      'https://www.aula.dk/portal/#/beskeder/1002',
+    ]);
+  });
+
+  test('posts carry a webUrl, and a post without an id is left alone', async () => {
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) },
+      { status: 200, body: envelope({ posts: [{ id: 2001, title: 'a' }, { title: 'no id' }] }) },
+    );
+    const data = await makeClient(http).getPosts({ institutionProfileIds: [1] });
+    expect(data?.posts?.[0]?.webUrl).toBe('https://www.aula.dk/portal/#/overblik/2001');
+    expect(data?.posts?.[1]).toEqual({ title: 'no id' });
+  });
+
+  test('only shared-post notifications get a webUrl', async () => {
+    const base = {
+      institutionProfileId: 1001,
+      institutionCode: '000000',
+      notificationType: 'Badge',
+      expires: '2030-01-03T08:00:00+00:00',
+      triggered: '2030-01-01T08:00:00+00:00',
+      relatedChildInstitutionProfileId: null,
+    };
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) },
+      {
+        status: 200,
+        body: envelope([
+          {
+            ...base,
+            notificationId: 'PostSharedWithMe:2001:Badge',
+            notificationEventType: 'PostSharedWithMe',
+            notificationArea: 'Posts',
+            postId: 2001,
+            postTitle: 'Example post',
+            groupId: null,
+            groupName: null,
+          },
+          {
+            ...base,
+            notificationId: 'NewMedia:3001:Badge',
+            notificationEventType: 'NewMedia',
+            notificationArea: 'Album',
+            mediaId: 3001,
+            albumId: 3002,
+            relatedChildName: null,
+          },
+        ]),
+      },
+    );
+    const [shared, media] = await makeClient(http).getNotifications();
+    expect(shared && 'webUrl' in shared ? shared.webUrl : undefined).toBe(
+      'https://www.aula.dk/portal/#/overblik/2001',
+    );
+    expect(media && 'webUrl' in media).toBe(false);
+  });
+
+  test('a notifications payload that is not an array is handed back untouched', async () => {
+    const http = new FakeHttp();
+    http.enqueue(
+      { status: 200, body: envelope({ profiles: [] }) },
+      { status: 200, body: envelope({}) },
+      { status: 200, body: envelope({ notifications: [] }) },
+    );
+    // Typed as an array, but the CLI tolerates other nestings, so compare loosely.
+    const out: unknown = await makeClient(http).getNotifications();
+    expect(out).toEqual({ notifications: [] });
   });
 });

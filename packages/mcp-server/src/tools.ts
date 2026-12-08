@@ -6,9 +6,12 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AulaPost } from '@aula-mcp/aula-client';
+import { TokenStoreError } from '@aula-mcp/aula-auth';
+import type { AulaPost, PostAttachment, ThreadMessage } from '@aula-mcp/aula-client';
 import {
+  AulaApiError,
   AulaStepUpRequiredError,
+  decodeHtmlEntities,
   htmlToText,
   isoDate,
   isoWeekString,
@@ -18,8 +21,34 @@ import {
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { AulaContext } from './aula-context.ts';
-import { resolveCalendarRange } from './calendar-range.ts';
+import { resolveCalendarRange, toCopenhagenIso } from './calendar-range.ts';
+import { GATED_CONTACT_FILTERS, gateContactList } from './contact-gate.ts';
 import { buildDiscoverManifest } from './discover.ts';
+import {
+  gateNotifications,
+  isSensitiveThread,
+  redactSensitiveThread,
+  SensitiveThreadMemory,
+  sensitiveAllowed,
+  sensitiveWithheld,
+} from './sensitive-gate.ts';
+
+/** One memory of sensitive thread ids per AulaContext, so every session that
+ *  shares a login also shares what it has learned about which threads are
+ *  sensitive. */
+const sensitiveMemories = new WeakMap<object, SensitiveThreadMemory>();
+function sensitiveMemoryFor(context: object): SensitiveThreadMemory {
+  let memory = sensitiveMemories.get(context);
+  if (!memory) {
+    memory = new SensitiveThreadMemory();
+    sensitiveMemories.set(context, memory);
+  }
+  return memory;
+}
+
+/** How many thread-list pages (20 each) get_thread / get_attachment search for
+ *  a thread's row before trusting the thread payload alone. */
+const SENSITIVE_LOOKUP_PAGES = 3;
 
 const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
 
@@ -98,47 +127,151 @@ function currentWeekRange(): { from: string; to: string } {
   return { from: isoDate(monday), to: isoDate(sunday) };
 }
 
-type ConsentEntry = {
-  institutionProfile?: {
-    id?: number;
-    role?: string; // "guardian" | "child"
+export type ReadFailureReason = 'step_up_required' | 'session_expired' | 'network' | 'unreadable';
+
+/** Why a thread could not be read, in a shape the client can act on. */
+export interface ReadFailure {
+  readable: false;
+  /** Machine-readable reason (kept under `error` for existing consumers). */
+  error: ReadFailureReason;
+  message: string;
+  /** What to tell the user / do next. */
+  action: string;
+  retryable: boolean;
+}
+
+/** Map a thrown error to a ReadFailure. Never echoes raw error text except
+ *  Aula's own step-up message, so tokens/URLs can't leak into tool output. */
+export function describeReadFailure(err: unknown): ReadFailure {
+  if (err instanceof AulaStepUpRequiredError) {
+    return {
+      readable: false,
+      error: 'step_up_required',
+      message: err.message || 'This thread is sensitive and needs MitID step-up.',
+      action:
+        'Ask the user to run `aula login` and approve it in the MitID app, then retry. ' +
+        'Other threads are unaffected.',
+      retryable: true,
+    };
+  }
+  // Only 401 is a session problem. A 410 means Aula retired the API version;
+  // AulaClient already bumps it and retries, so one that surfaces here is a
+  // version-handling failure and falls through to `unreadable`.
+  if (err instanceof AulaApiError && err.status === 401) {
+    return {
+      readable: false,
+      error: 'session_expired',
+      message: `Aula rejected the session (status ${err.status}).`,
+      action: 'Ask the user to run `aula login` again, then retry.',
+      retryable: true,
+    };
+  }
+  if (err instanceof AulaApiError) {
+    return {
+      readable: false,
+      error: 'unreadable',
+      message: `Aula returned status ${err.status} for this thread.`,
+      action: 'Retry later; if it persists, run `aula doctor`.',
+      retryable: err.status >= 500,
+    };
+  }
+  // TokenStoreError has no typed "missing" variant, so match its message.
+  // Source: packages/aula-auth/src/token-store.ts ("No tokens on disk...").
+  if (err instanceof TokenStoreError && /No tokens/i.test(err.message)) {
+    return {
+      readable: false,
+      error: 'session_expired',
+      message: 'No saved Aula login.',
+      action: 'Ask the user to run `aula login`.',
+      retryable: true,
+    };
+  }
+  return {
+    readable: false,
+    error: err instanceof TypeError ? 'network' : 'unreadable',
+    message:
+      err instanceof TypeError
+        ? 'Could not reach Aula.'
+        : 'The thread could not be read for an unknown reason.',
+    action: 'Retry; if it persists, run `aula doctor`.',
+    retryable: true,
   };
-};
+}
 
 /**
- * Every institution profile (guardian + child, across all institutions) for
- * the authenticated guardian, read from consents.getConsentResponses — the
- * only endpoint that surfaces the club child identity that profiles.list and
- * discover both omit. Returns a guardian id first so the posts call is
- * authorized. Only the logged-in user's own profiles appear here, so the
- * other parent can never leak in.
+ * Aula stores message bodies as HTML. Escape the user's plain text and turn
+ * blank-line-separated blocks into paragraphs, single newlines into <br>.
  */
-async function resolveFamilyProfileIds(
-  client: Awaited<ReturnType<AulaContext['getClient']>>,
-): Promise<number[]> {
-  // rawRequest unwraps the Aula envelope to `.data`, so this is the
-  // consent-entry array directly. Guard against either shape regardless.
-  const raw = (await client.rawRequest('consents.getConsentResponses', {
-    returnOnlyPendingConsentResponses: 'false',
-  })) as { data?: ConsentEntry[] } | ConsentEntry[] | null;
+export function plainTextToHtml(text: string): string {
+  const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return escaped
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0)
+    .map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`)
+    .join('');
+}
 
-  const entries: ConsentEntry[] = Array.isArray(raw) ? raw : (raw?.data ?? []);
+/** Messages up to this many characters are returned whole. */
+const SHORT_MESSAGE_CHARS = 600;
+/** Longer messages are cut to this many characters for `excerpt`. */
+const EXCERPT_CHARS = 300;
 
-  const guardianIds: number[] = [];
-  const childIds: number[] = [];
-  for (const { institutionProfile: ip } of entries) {
-    if (!ip?.id) continue;
-    (ip.role === 'guardian' ? guardianIds : childIds).push(ip.id);
+export interface MessagePreview {
+  sender?: string;
+  sentAt?: string;
+  hasAttachments: boolean;
+  /** Plain-text length of the full message. */
+  length: number;
+  /** Short messages: the whole text. Long ones: omitted, see `excerpt`. */
+  text?: string;
+  /** Long messages: the opening, cut at a word boundary. */
+  excerpt?: string;
+  /** True when the message is long — summarise it for the user, don't paste it. */
+  needsSummary: boolean;
+}
+
+/** Whole text when short, an excerpt plus a flag to summarise when long. */
+export function previewMessage(msg: ThreadMessage): MessagePreview {
+  const text = htmlToText(msg.text?.html ?? msg.text?.plain ?? '').trim();
+  const base = {
+    ...(msg.sender?.fullName ? { sender: msg.sender.fullName } : {}),
+    ...(msg.sendDateTime ? { sentAt: msg.sendDateTime } : {}),
+    hasAttachments: msg.hasAttachments === true || (msg.attachments?.length ?? 0) > 0,
+    length: text.length,
+  };
+  if (text.length <= SHORT_MESSAGE_CHARS) return { ...base, text, needsSummary: false };
+  const cut = text.slice(0, EXCERPT_CHARS);
+  const lastSpace = cut.lastIndexOf(' ');
+  const excerpt = `${(lastSpace > EXCERPT_CHARS / 2 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+  return { ...base, excerpt, needsSummary: true };
+}
+
+/** Newest message of a thread's messages, by send time (falls back to last). */
+function newestMessage(messages: ThreadMessage[]): ThreadMessage | undefined {
+  let best: ThreadMessage | undefined;
+  for (const m of messages) {
+    if (!best || (m.sendDateTime ?? '') >= (best.sendDateTime ?? '')) best = m;
   }
+  return best;
+}
 
-  if (guardianIds.length === 0) {
-    throw new Error(
-      'resolveFamilyProfileIds: consents.getConsentResponses returned no guardian ' +
-        'profile to authorize the request.',
-    );
-  }
-  // Guardian(s) first, then children; dedupe.
-  return [...new Set([...guardianIds, ...childIds])];
+/** Run `fn` over `items` with at most `limit` in flight, keeping order. */
+async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
 }
 
 interface PdfTextResult {
@@ -147,18 +280,134 @@ interface PdfTextResult {
   info: unknown;
 }
 
+/** A post attachment as the posts feed reports it. */
+export interface SlimPostAttachment {
+  /** `file` and `media` download with aula.posts.get_attachment; the rest don't. */
+  kind: 'file' | 'media' | 'link' | 'document' | 'unknown';
+  name?: string;
+  /** Exact presigned URL for file/media; the target page for a link. */
+  url?: string;
+  mediaType?: string;
+  /** False when aula.posts.get_attachment can't fetch it. */
+  downloadable: boolean;
+  /** Aula's id for a Dokumenter file. */
+  documentId?: number;
+  /** For `unknown` only: which envelopes Aula filled, so the shape can be added. */
+  fields?: string[];
+  /** What to tell the user when it can't be downloaded. */
+  note?: string;
+}
+
+/** `{ name }` when there is one, so absent names stay absent. */
+const named = (name: string | undefined) => (name ? { name } : {});
+
+const OPEN_IN_AULA = 'Not downloadable through this connector yet. Open the post in Aula (webUrl).';
+
+/**
+ * Classify one post attachment. Never drops one: an attachment the connector
+ * can't fetch is still listed, so the reader knows it exists and can say so
+ * instead of reporting a post with no attachment. Exported for tests.
+ */
+export function slimPostAttachment(a: PostAttachment): SlimPostAttachment {
+  // Images and video carry their URL under `media.file`, as on thread messages.
+  const file = a.file ?? a.media?.file ?? undefined;
+  const url = file?.url ?? a.url;
+  if (url) {
+    const mediaType = file?.mediaType ?? a.media?.mediaType;
+    return {
+      kind: a.file || !a.media ? 'file' : 'media',
+      ...named(file?.name ?? a.media?.title ?? a.name),
+      url, // get_attachment needs the exact URL
+      ...(mediaType ? { mediaType } : {}),
+      downloadable: true,
+    };
+  }
+  if (a.link?.url) {
+    return {
+      kind: 'link',
+      ...named(a.link.name ?? a.link.title ?? a.name),
+      url: a.link.url,
+      downloadable: false,
+      note: 'A web link, not a file. Open the URL in a browser.',
+    };
+  }
+  if (a.document) {
+    return {
+      kind: 'document',
+      ...named(a.document.title ?? a.name),
+      ...(a.document.id != null ? { documentId: a.document.id } : {}),
+      downloadable: false,
+      note: OPEN_IN_AULA,
+    };
+  }
+  const record = a as Record<string, unknown>;
+  return {
+    kind: 'unknown',
+    ...named(a.name),
+    downloadable: false,
+    fields: Object.keys(record).filter((k) => record[k] != null),
+    note: OPEN_IN_AULA,
+  };
+}
+
+export interface PostLink {
+  kind: 'link' | 'image';
+  url: string;
+  /** Link text, when the anchor has any. */
+  text?: string;
+}
+
+/**
+ * Links and images embedded in a post's HTML body. htmlToText drops tags,
+ * so without this a post that links its "attached document" in the text
+ * (rather than as an Aula attachment) loses the link entirely. Only http(s)
+ * URLs; inline data: images are skipped. Exported for tests.
+ */
+export function extractPostLinks(html: string): PostLink[] {
+  const out: PostLink[] = [];
+  const seen = new Set<string>();
+  const add = (link: PostLink): void => {
+    if (!/^https?:\/\//i.test(link.url) || seen.has(link.url) || out.length >= 20) return;
+    seen.add(link.url);
+    out.push(link);
+  };
+  // Linear scan: `[^<>]*` stops at the next tag, so malformed HTML (unclosed
+  // tags, stray quotes) can't make the regex backtrack across the whole post.
+  const lower = html.toLowerCase();
+  for (const m of html.matchAll(/<(a|img)\b([^<>]*)>/gi)) {
+    if (out.length >= 20) break;
+    const tag = (m[1] ?? '').toLowerCase();
+    const attrs = m[2] ?? '';
+    const attr = tag === 'a' ? 'href' : 'src';
+    const v = new RegExp(`\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(
+      attrs,
+    );
+    const raw = v?.[1] ?? v?.[2] ?? v?.[3];
+    if (!raw) continue;
+    const url = decodeHtmlEntities(raw).trim();
+    if (tag === 'img') {
+      add({ kind: 'image', url });
+      continue;
+    }
+    // Anchor text runs to the next `</a`, bounded so a missing close tag
+    // can't pull in the rest of the post.
+    const textStart = (m.index ?? 0) + m[0].length;
+    const close = lower.indexOf('</a', textStart);
+    const text =
+      close === -1 || close - textStart > 2000 ? '' : htmlToText(html.slice(textStart, close));
+    add({ kind: 'link', url, ...(text ? { text } : {}) });
+  }
+  return out;
+}
+
 /** Keep only what a reader (and the attachment-download tool) needs. Exported for tests. */
 export function slimPost(post: AulaPost) {
-  const attachments = (post.attachments ?? [])
-    .map((a) => ({
-      name: a.file?.name ?? a.name,
-      url: a.file?.url ?? a.url, // get_attachment needs the exact URL
-      ...(a.file?.mediaType ? { mediaType: a.file.mediaType } : {}),
-    }))
-    .filter((a) => a.url);
+  const attachments = (post.attachments ?? []).map(slimPostAttachment);
+  const links = extractPostLinks(post.content?.html ?? '');
 
   return {
     id: post.id, // needed for aula.posts.get_attachment's postId
+    ...(post.webUrl ? { webUrl: post.webUrl } : {}),
     title: post.title,
     date: post.publishAt ?? post.timestamp,
     author: post.ownerProfile?.fullName,
@@ -168,6 +417,7 @@ export function slimPost(post: AulaPost) {
     ...(post.isImportant ? { isImportant: true } : {}),
     content: htmlToText(post.content?.html ?? ''),
     ...(attachments.length ? { attachments } : {}),
+    ...(links.length ? { links } : {}),
   };
 }
 
@@ -229,7 +479,44 @@ export function validateSetTemplateArgs(args: SetTemplateArgs): string[] {
   return problems;
 }
 
+/**
+ * Appended to the descriptions of tools whose results carry `webUrl`, so the
+ * agent knows what the link is good for — and what it isn't.
+ */
+const WEB_URL_NOTE =
+  ' Each item has a `webUrl`: an in-app route (`#/...` on www.aula.dk) that opens in a ' +
+  'browser with a logged-in Aula session, not in the Aula app.';
+
 export function registerTools(server: McpServer, context: AulaContext): void {
+  const sensitive = sensitiveMemoryFor(context);
+
+  /**
+   * Before a tool releases a thread's content: withhold it when the thread is
+   * known sensitive. When its list row has never been inspected, look it up in
+   * the newest pages first, so a flag Aula only sets on the row still counts.
+   */
+  async function withholdIfSensitive(
+    threadId: number,
+  ): Promise<ReturnType<typeof jsonContent> | undefined> {
+    if (sensitiveAllowed()) return undefined;
+    if (!sensitive.has(threadId) && !sensitive.wasListed(threadId)) {
+      const client = await context.getClient();
+      try {
+        for (let page = 0; page < SENSITIVE_LOOKUP_PAGES; page++) {
+          const { threads, hasMorePages } = await client.getThreadsPage({ page });
+          for (const t of threads) {
+            sensitive.markListed(t.id);
+            if (isSensitiveThread(t)) sensitive.remember(t.id);
+          }
+          if (sensitive.wasListed(threadId) || !hasMorePages) break;
+        }
+      } catch {
+        // The lookup is an extra guard. If the list call fails, the caller
+        // still checks the thread payload's flag and Aula's step-up refusal.
+      }
+    }
+    return sensitive.has(threadId) ? jsonContent({ threadId, ...sensitiveWithheld() }) : undefined;
+  }
   // --- aula.discover -------------------------------------------------------
 
   server.registerTool(
@@ -600,6 +887,52 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         return jsonContent({ ok: true, threadId: args.threadId, messageId, result });
       },
     );
+
+    // --- aula.messages.reply (gated, write) --------------------------------
+    //
+    // Two-step: without `send: true` nothing is posted and the tool returns the
+    // exact text for the user to approve. A sent message cannot be recalled.
+
+    server.registerTool(
+      'aula.messages.reply',
+      {
+        title: 'Reply in a message thread',
+        description:
+          'Reply to an existing Aula thread. WRITES to Aula — enabled when ' +
+          'AULA_MCP_WRITE=1. Two steps: call WITHOUT `send` first to get a preview, show ' +
+          'the user the exact text, and only call again with `send: true` after they ' +
+          'explicitly approve it. A sent message cannot be recalled and goes to the ' +
+          "thread's other participants (e.g. the child's teacher). Replies only; it " +
+          'cannot start a new thread.',
+        inputSchema: {
+          threadId: z
+            .number()
+            .int()
+            .positive()
+            .describe('Thread id from aula.messages.list_threads.'),
+          text: z.string().min(1).max(5000).describe('Plain-text reply body.'),
+          send: z
+            .boolean()
+            .optional()
+            .describe('Must be true to actually send. Omit to get a preview only.'),
+        },
+      },
+      async (args) => {
+        if (args.send !== true) {
+          return jsonContent({
+            ok: true,
+            sent: false,
+            preview: { threadId: args.threadId, text: args.text },
+            message: 'Not sent. Show this text to the user and call again with send: true to send.',
+          });
+        }
+        const client = await context.getClient();
+        // Same guardian-profile priming as the other messaging tools.
+        await context.getGuardianUserId();
+        const result = await client.replyToThread(args.threadId, plainTextToHtml(args.text));
+        return jsonContent({ ok: true, sent: true, threadId: args.threadId, result });
+      },
+    );
   }
 
   // --- aula.calendar.events ------------------------------------------------
@@ -609,11 +942,15 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     {
       title: 'Calendar events (school schedule)',
       description:
+        'The lesson timetable (skoleskema): subjects, times, rooms — not the weekly letter ' +
+        'a teacher writes (that is aula.ugeplan.* / aula.ugebrev.*). ' +
         'Lessons + events for the given child institution-profile IDs. ' +
         'Call aula.discover first and pass children[].id as profileIds. ' +
         'Pass `range` for a preset window (today/tomorrow/this_week/next_week) ' +
         'OR `start`+`end` for a specific window. Timestamps are formatted as Aula ' +
-        'expects: "YYYY-MM-DD HH:MM:SS.0000+ZZZZ". Aula uses Europe/Copenhagen.',
+        'expects: "YYYY-MM-DD HH:MM:SS.0000+ZZZZ". Aula uses Europe/Copenhagen. Returned ' +
+        'startDateTime/endDateTime are converted to Europe/Copenhagen local time (with offset); ' +
+        'read the time as shown.',
       inputSchema: {
         profileIds: z
           .array(z.number().int().positive())
@@ -646,7 +983,15 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         end,
         ...(args.resourceIds ? { resourceIds: args.resourceIds } : {}),
       });
-      return jsonContent(events);
+      // Aula returns these in UTC; agents read the wall-clock part and report
+      // lessons 1–2 hours early. Re-express them in Copenhagen time (#126).
+      return jsonContent(
+        events.map((e) => ({
+          ...e,
+          startDateTime: toCopenhagenIso(e.startDateTime),
+          endDateTime: toCopenhagenIso(e.endDateTime),
+        })),
+      );
     },
   );
 
@@ -656,7 +1001,12 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     'aula.notifications.list',
     {
       title: 'Aula notifications',
-      description: 'Unread items + activity for the active guardian profile.',
+      description:
+        'Unread items + activity for the active guardian profile. `webUrl` is set on ' +
+        'shared-post notifications only; it is an in-app route (`#/...` on www.aula.dk) that opens ' +
+        'in a browser with a logged-in Aula session, not in the Aula app. Notifications ' +
+        'about sensitive messages come with `withheld: true` and no title or text ' +
+        'unless the server runs with AULA_MCP_SENSITIVE=1.',
       inputSchema: {},
     },
     async () => {
@@ -664,7 +1014,82 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // See aula.messages.get_thread below — guardian profile must be
       // primed or Aula's `*ForActiveProfile` endpoints 403.
       await context.getGuardianUserId();
-      return jsonContent(await client.getNotifications());
+      const notifications = await client.getNotifications();
+      return jsonContent(
+        sensitiveAllowed() ? notifications : gateNotifications(notifications, sensitive),
+      );
+    },
+  );
+
+  // --- aula.groups.list ----------------------------------------------------
+
+  server.registerTool(
+    'aula.groups.list',
+    {
+      title: 'Aula groups (classes)',
+      description:
+        'Classes and groups the family’s children belong to. Use the returned ' +
+        'group ids with aula.contacts.list.',
+      inputSchema: {
+        childInstitutionProfileIds: z
+          .array(z.number())
+          .min(1)
+          .optional()
+          .describe('Optional. Omit to cover every child in the family.'),
+      },
+    },
+    async (args) => {
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      const ids =
+        args.childInstitutionProfileIds ?? (await client.getFamilyInstitutionProfileIds());
+      return jsonContent(await client.getGroups(ids));
+    },
+  );
+
+  // --- aula.contacts.list --------------------------------------------------
+
+  server.registerTool(
+    'aula.contacts.list',
+    {
+      title: 'Aula contact list (group members)',
+      description:
+        'Members of one group or class, from aula.groups.list. Contains other ' +
+        'families’ personal data (names, birthdays) — only surface what the user asked for.',
+      inputSchema: {
+        groupId: z.number().int(),
+        filter: z
+          .string()
+          .optional()
+          .describe('Aula role filter: "child" (default), "guardian" or "employee".'),
+        page: z.number().int().min(1).optional().describe('1-based page. Defaults to 1.'),
+      },
+    },
+    async (args) => {
+      // The consent gate follows the rules of Aula's contacts page, which only
+      // offers these three filters; any other value is refused, not guessed at.
+      const filter = args.filter ?? 'child';
+      if (!(GATED_CONTACT_FILTERS as readonly string[]).includes(filter)) {
+        return jsonContent({
+          error: 'unsupported_filter',
+          message: `Use filter ${GATED_CONTACT_FILTERS.map((f) => `"${f}"`).join(', ')}.`,
+        });
+      }
+      const client = await context.getClient();
+      await context.getGuardianUserId();
+      const rows = await client.getContactList({
+        groupId: args.groupId,
+        filter,
+        ...(args.page !== undefined ? { page: args.page } : {}),
+      });
+      const gated = gateContactList(rows);
+      if (gated === undefined) {
+        return jsonContent({
+          error: 'unexpected_shape',
+          message: 'Aula did not return a list of contacts.',
+        });
+      }
+      return jsonContent(gated);
     },
   );
 
@@ -676,7 +1101,12 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       title: 'Aula posts (class news feed)',
       description:
         'Teacher posts and class-level updates, across every institution the ' +
-        'family belongs to (school and club).',
+        'family belongs to (school and club). Every attachment is listed: ' +
+        'those with `downloadable: true` open with aula.posts.get_attachment; ' +
+        'for the others, relay their `note` to the user rather than saying ' +
+        'the post has no attachment. `links` holds links and images embedded ' +
+        'in the post text.' +
+        WEB_URL_NOTE,
       inputSchema: {
         limit: z.number().int().min(1).max(50).optional(),
         index: z.number().int().min(0).optional(),
@@ -700,7 +1130,8 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // Profile-scoped feed needs the guardian profile activated, or Aula 403s.
       await context.getGuardianUserId();
 
-      const institutionProfileIds = args.profileIds ?? (await resolveFamilyProfileIds(client));
+      const institutionProfileIds =
+        args.profileIds ?? (await client.getFamilyInstitutionProfileIds());
 
       const result = await client.getPosts({
         ...(args.limit !== undefined ? { limit: args.limit } : {}),
@@ -756,9 +1187,30 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         'hasMorePages }`: when `hasMorePages` is true there are older threads you have ' +
         'not seen, so keep calling with `page` + 1 before concluding anything about the ' +
         'mailbox as a whole (e.g. "no unread messages"). A single call answers "what ' +
-        'arrived recently", never "what does the mailbox contain".',
+        'arrived recently", never "what does the mailbox contain". By default each ' +
+        'unread thread also carries `latest`: sender, time, attachment flag and the newest ' +
+        'message — whole in `text` when short, otherwise an `excerpt` with ' +
+        '`needsSummary: true`. For those, fetch aula.messages.get_thread if you need ' +
+        'more and summarise it for the user rather than pasting it. A thread whose ' +
+        'content cannot be read gets `latest: { readable: false, error, message, action, ' +
+        'retryable }`. Threads Aula marks sensitive ("Følsom") are withheld by default: ' +
+        'the row keeps only id, read state, time and `webUrl`, with `sensitive: true`, ' +
+        '`withheld: true` and `latest.error: "sensitive_withheld"`. Tell the user they ' +
+        'have a sensitive message to read in Aula, once, and do not guess at its ' +
+        'content. They are shown in full only when the server runs with ' +
+        'AULA_MCP_SENSITIVE=1.' +
+        WEB_URL_NOTE,
       inputSchema: {
         page: z.number().int().min(0).default(0).optional(),
+        includeContent: z
+          .enum(['unread', 'all', 'none'])
+          .optional()
+          .describe(
+            'Which threads get `latest` (one extra Aula call per thread). Default "unread". ' +
+              'Use "all" only when you need to summarise read threads too; use "none" ' +
+              'for a cheap "anything new?" check, since each thread already has ' +
+              '`lastMessage` sender and time.',
+          ),
         pageSize: z
           .number()
           .int()
@@ -777,7 +1229,56 @@ export function registerTools(server: McpServer, context: AulaContext): void {
         ...(args.page !== undefined ? { page: args.page } : {}),
         ...(args.pageSize !== undefined ? { pageSize: args.pageSize } : {}),
       });
-      return jsonContent(page);
+      const allowSensitive = sensitiveAllowed();
+      const withhold = (thread: (typeof page.threads)[number]) => ({
+        ...redactSensitiveThread(thread as unknown as Record<string, unknown>),
+        latest: sensitiveWithheld(),
+      });
+      // A row is treated as sensitive when its own flag says so or when an
+      // earlier call (thread payload, step-up refusal, notification) saw it.
+      const isSensitive = (t: (typeof page.threads)[number]) => {
+        sensitive.markListed(t.id);
+        if (isSensitiveThread(t)) sensitive.remember(t.id);
+        return sensitive.has(t.id);
+      };
+      const listed = allowSensitive
+        ? page.threads
+        : page.threads.map((t) => (isSensitive(t) ? withhold(t) : t));
+      const includeContent = args.includeContent ?? 'unread';
+      if (includeContent === 'none') return jsonContent({ ...page, threads: listed });
+      const threads = await mapLimit(page.threads, 5, async (thread) => {
+        if (!allowSensitive && isSensitive(thread)) return withhold(thread);
+        // Read threads are skipped by default: each fetch is one more Aula
+        // request, and the agent usually only summarises what's new.
+        if (includeContent === 'unread' && thread.read) return thread;
+        try {
+          const result = await client.getMessagesForThread(thread.id);
+          // The list row may lack the flag while the thread payload has it.
+          if (result.sensitive) sensitive.remember(thread.id);
+          if (!allowSensitive && result.sensitive) return withhold(thread);
+          const newest = newestMessage(result.messages);
+          return {
+            ...thread,
+            latest: newest
+              ? { readable: true, ...previewMessage(newest) }
+              : { readable: false, error: 'no_messages', retryable: false },
+          };
+        } catch (err) {
+          const failure = describeReadFailure(err);
+          // Aula only answers step_up_required for sensitive threads, so with
+          // the gate on that row is withheld like any other sensitive one.
+          if (failure.error === 'step_up_required') sensitive.remember(thread.id);
+          if (!allowSensitive && failure.error === 'step_up_required') return withhold(thread);
+          // Thread metadata (subject, sender, unread) is kept; only the body is
+          // withheld. `sensitive` lets the client render a clear row for it.
+          return {
+            ...thread,
+            ...(failure.error === 'step_up_required' ? { sensitive: true } : {}),
+            latest: failure,
+          };
+        }
+      });
+      return jsonContent({ ...page, threads });
     },
   );
 
@@ -963,9 +1464,13 @@ export function registerTools(server: McpServer, context: AulaContext): void {
     {
       title: 'Read a single thread',
       description:
-        'Returns subject + every message in the thread. If the thread is sensitive, ' +
-        'this tool returns an error code that means the user must MitID step-up to read it ' +
-        '(currently a fresh `aula login` from the CLI).',
+        'Returns subject + every message in the thread. If the thread cannot be read, ' +
+        'this tool does not throw: it returns `{ readable: false, error, message, action, ' +
+        'retryable }`. `error: "sensitive_withheld"` means Aula marks the thread ' +
+        'sensitive and the server withholds it (the default; AULA_MCP_SENSITIVE=1 ' +
+        'lifts it): tell the user to read it in Aula and do not guess at its content. ' +
+        '`error: "step_up_required"` means the user must approve a MitID step-up ' +
+        '(`aula login`); relay `action` to them.',
       inputSchema: {
         threadId: z.number().int().positive(),
         page: z.number().int().min(0).default(0).optional(),
@@ -982,21 +1487,24 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       // skipping discover), no priming has happened. getGuardianUserId
       // memoises after the first call, so this is a no-op once primed.
       await context.getGuardianUserId();
+      const withheld = await withholdIfSensitive(args.threadId);
+      if (withheld) return withheld;
       try {
-        return jsonContent(
-          await client.getMessagesForThread(args.threadId, {
-            ...(args.page !== undefined ? { page: args.page } : {}),
-          }),
-        );
-      } catch (e) {
-        if (e instanceof AulaStepUpRequiredError) {
-          return jsonContent({
-            error: 'step_up_required',
-            message: e.message,
-            hint: 'Run `aula login` again to refresh your session, then retry.',
-          });
+        const result = await client.getMessagesForThread(args.threadId, {
+          ...(args.page !== undefined ? { page: args.page } : {}),
+        });
+        if (result.sensitive) sensitive.remember(args.threadId);
+        if (!sensitiveAllowed() && result.sensitive) {
+          return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
         }
-        throw e;
+        return jsonContent(result);
+      } catch (e) {
+        const failure = describeReadFailure(e);
+        if (failure.error === 'step_up_required') sensitive.remember(args.threadId);
+        if (!sensitiveAllowed() && failure.error === 'step_up_required') {
+          return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+        }
+        return jsonContent({ threadId: args.threadId, ...failure });
       }
     },
   );
@@ -1034,8 +1542,24 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       await context.getGuardianUserId();
       // Re-fetch the thread to get a fresh URL; presigned URLs age out
       // within ~1h and we never want to download against a cached one.
-      const { messages } = await client.getMessagesForThread(args.threadId);
-      const flat = messages.flatMap((m) => m.attachments ?? []);
+      const withheld = await withholdIfSensitive(args.threadId);
+      if (withheld) return withheld;
+      let thread: Awaited<ReturnType<typeof client.getMessagesForThread>>;
+      try {
+        thread = await client.getMessagesForThread(args.threadId);
+      } catch (e) {
+        const failure = describeReadFailure(e);
+        if (failure.error === 'step_up_required') sensitive.remember(args.threadId);
+        if (!sensitiveAllowed() && failure.error === 'step_up_required') {
+          return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+        }
+        return jsonContent({ threadId: args.threadId, ...failure });
+      }
+      if (thread.sensitive) sensitive.remember(args.threadId);
+      if (!sensitiveAllowed() && thread.sensitive) {
+        return jsonContent({ threadId: args.threadId, ...sensitiveWithheld() });
+      }
+      const flat = thread.messages.flatMap((m) => m.attachments ?? []);
       const att = flat[args.attachmentIndex];
       // Images (and other media) arrive with `file: null` and the real envelope
       // under `media.file`.
@@ -1070,7 +1594,8 @@ export function registerTools(server: McpServer, context: AulaContext): void {
       title: 'Download a post attachment to local disk',
       description:
         'Download an attachment from a news feed post and write it to a local ' +
-        'temporary file, returning the path. Pass `url` and `name` exactly as ' +
+        'temporary file, returning the path. Only for attachments marked ' +
+        '`downloadable: true`. Pass `url` and `name` exactly as ' +
         'they appear in the attachments array from `aula.posts.list` — the ' +
         'CloudFront signature is part of the URL, so altering a single ' +
         'character produces a MalformedSignature 403.',

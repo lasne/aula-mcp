@@ -24,13 +24,11 @@ This is the lasne fork of [Casperjuel/aula-mcp](https://github.com/Casperjuel/au
 2. **Install `aula-mcp (lasne)`** from the repository section of the same
    name. If the upstream `aula-mcp` add-on is still installed, stop it
    first — both publish host port 7878.
-3. **Start it** and log in from the sidebar (next section). The options are
-   the ones you already know (`allow_remote`, `aula_mcp_key`, `log`) and
-   the defaults are unchanged. This is a separate add-on from the upstream
-   store entry, so Supervisor does not copy its saved options across: set
-   `aula_mcp_key` again only if you had changed it from empty, and set
-   `log` / `allow_remote` again only if you had changed them from the
-   defaults (`false` / `true`).
+3. **Start it** and log in from the sidebar (next section). This is a
+   separate add-on, so Supervisor does not copy options from upstream.
+   New options in this release: `mcp_token` (set it — see below) and
+   `include_sensitive` (leave off). Set `aula_mcp_key` again only if you
+   had changed it from empty.
 
 ## First-time: log in via the add-on's web UI
 
@@ -84,7 +82,9 @@ In the add-on's Configuration tab:
 | Option | Default | Notes |
 | --- | --- | --- |
 | `aula_mcp_key` | `""` | Encryption key for the token store. Leave empty unless you set one when exporting tokens. |
+| `mcp_token` | `""` | **Recommended.** A long random password for port 7878. When set, add `?token=<value>` to the URL in HA's MCP integration. Empty = anyone on your network can read your children's Aula data. |
 | `log` | `false` | Verbose logs (auth flow, HTTP calls). Useful when something's stuck. |
+| `include_sensitive` | `false` | Messages Aula marks as sensitive ("Følsom") are withheld from the AI by default: it is told a sensitive message exists, never its subject or content. Turn on only if you accept that content reaching your conversation agent. |
 | `allow_remote` | `true` | Bind to `0.0.0.0` so HA + other LAN devices can reach the server. Disable only if you front the addon with Ingress / reverse proxy. |
 
 Start the add-on. Check the log — should see `aula-mcp listening on http://0.0.0.0:7878/mcp`.
@@ -92,10 +92,41 @@ Start the add-on. Check the log — should see `aula-mcp listening on http://0.0
 ## Connect HA's MCP client
 
 1. Settings → Devices & Services → Add Integration → **Model Context Protocol**.
-2. **SSE Server URL:** `http://homeassistant.local:7878/sse` (or `http://<container-host>:7878/sse` if HA isn't on `homeassistant.local`).
-3. Save. HA discovers the tool surface (`aula.discover`, `aula.ugeplan.*`,
-   `aula.lektier.easyiq`, `aula.messages.*`, …) and exposes it to whatever
+2. **SSE Server URL:** `http://homeassistant.local:7878/sse?token=<mcp_token>`
+   (drop `?token=…` if you left `mcp_token` empty; use `http://<container-host>:7878/…`
+   if HA isn't on `homeassistant.local`). Generate a token with e.g.
+   `openssl rand -hex 24`.
+3. Save. HA discovers the tool surface and exposes it to whatever
    conversation agent you've configured (Settings → Voice assistants).
+
+## What it exposes in Home Assistant
+
+The add-on is an MCP **server**, not an HA integration. It creates **no
+entities, sensors, events, services or dashboard cards**. HA sees it in two
+places only:
+
+- **Sidebar panel** (Ingress, `mdi:school`): the login page — status, MitID
+  QR login, identity picker, log out. Reachable only through HA's Ingress proxy.
+- **MCP tools** for your conversation agent, via HA's `mcp` integration
+  (port 7878, `/sse` or `/mcp`). All read-only by default:
+
+| Tool | What it reads |
+| --- | --- |
+| `aula.discover` | Children, institutions, which widgets are available — call first |
+| `aula.profiles.list` | Guardian + children profiles |
+| `aula.presence.today`, `aula.presence.templates` | Check-in status, pickup/attendance plans |
+| `aula.calendar.events` | Calendar events in a date range |
+| `aula.notifications.list` | Aula notifications |
+| `aula.groups.list`, `aula.contacts.list` | Groups and contact lists (contacts respect Aula's consent settings) |
+| `aula.posts.list`, `aula.posts.get_attachment` | Posts and their attachments |
+| `aula.messages.list_threads`, `aula.messages.get_thread`, `aula.messages.get_attachment` | Messages (reading does not mark them read in Aula) |
+| `aula.ugeplan.easyiq`, `aula.ugeplan.meebook`, `aula.ugeplan.easyiq_skoleportal` | Week plans from the school's widget provider |
+| `aula.lektier.easyiq`, `aula.opgaver.minuddannelse`, `aula.ugebrev.minuddannelse` | Homework, assignments, week letters |
+| `aula.huskelisten.systematic` | Homework reminders from Systematic |
+
+Write tools (`aula.presence.set_template`, `aula.presence.report_sick`,
+`aula.messages.mark_read`, `aula.messages.reply`) need `AULA_MCP_WRITE=1` and
+are **not available in the add-on** — it has no option to turn them on.
 
 ## Verify
 
@@ -110,21 +141,20 @@ The LLM should call `aula.discover` once, then a ugeplan-tool. If you see
 
 The image clones `https://github.com/lasne/aula-mcp` at branch `main` during
 the build (see `homeassistant-addon/build.yaml`). It does not clone
-`Casperjuel/aula-mcp`. Reinstall or update the add-on to rebuild against
-the latest commit on this fork. The entrypoint (`run.sh`) is taken from
-the add-on directory Supervisor checked out, so the persistent token path
-is the one in that checkout.
+`Casperjuel/aula-mcp`. When this add-on's version changes, Home Assistant
+offers the update and rebuilds that image. The entrypoint (`run.sh`) is
+taken from the add-on directory Supervisor checked out, so the persistent
+token path is the one in that checkout.
 
 ## Limitations
 
-- **No OAuth on the MCP endpoint yet.** The server is single-user — anyone
-  with LAN access to `:7878` can drive your Aula tokens. Inside a household
-  on a trusted LAN this is generally fine; if your network has untrusted
-  peers, set `allow_remote: false` and front the add-on with HA Ingress.
-- **MitID re-login is the sidebar again.** Access tokens refresh on their
-  own. When Aula rejects the refresh token, open the sidebar panel and log
-  in again; the new `tokens.json` and `.key` stay on `/data`. The
-  workstation export above is only a fallback.
+- **Set `mcp_token`.** Without it, anyone with LAN access to `:7878` can read
+  your children's Aula data. With it, the token sits in the integration's URL,
+  so treat that URL as a password. There is no per-user login on the MCP port.
+- **MitID re-login is the sidebar again.** The add-on refreshes the Aula
+  session in the background. When Aula rejects the refresh token, open the
+  sidebar panel and log in again; the new `tokens.json` and `.key` stay on
+  `/data`. The workstation export above is only a fallback.
 - **One arch image per build.** Pre-built multi-arch images aren't published;
   Supervisor builds the image locally on install. First start can take a
   minute or two on a Raspberry Pi.

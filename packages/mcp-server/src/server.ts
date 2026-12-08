@@ -24,6 +24,14 @@
  *   AULA_MCP_WRITE=1          — enable write tools (aula.presence.set_template);
  *                               the server is read-only without it
  *   AULA_MCP_LOG=1            — verbose console logs from auth/client layers
+ *   AULA_MCP_TRACE_FILE       — append every HTTP exchange as one redacted JSONL
+ *                               line to this file (created 0600; same redaction
+ *                               as `aula login --debug`). Off by default; an
+ *                               unusable path refuses to start. HTTP server
+ *                               only; server-stdio.ts ignores it.
+ *   AULA_MCP_TOKEN            — shared secret required on /mcp and /sse, as
+ *                               `Authorization: Bearer <token>` or `?token=`.
+ *                               Unset = no auth (fine on loopback only).
  *   AULA_MCP_ALLOW_REMOTE=1   — allow binding to non-loopback addresses (refuses
  *                               by default; the server is single-user and any
  *                               peer with /mcp access can drive your tokens)
@@ -31,22 +39,32 @@
  *                                GET /sse requests get 503'd (default 16)
  *   AULA_MCP_SSE_IDLE_MS       — evict /sse sessions idle for >this many ms
  *                                (default 300_000 = 5 min)
- *   AULA_MCP_HTTP_MAX_SESSIONS — max concurrent /mcp sessions before new
- *                                initialize requests get 503'd (default 16)
+ *   AULA_MCP_HTTP_MAX_SESSIONS — max concurrent /mcp sessions (default 16).
+ *                                When full, a new initialize evicts the least
+ *                                recently active idle session; 503 only if
+ *                                every session has a request in flight.
  *   AULA_MCP_HTTP_IDLE_MS      — evict /mcp sessions idle for >this many ms
  *                                (default 300_000 = 5 min)
  *   AULA_MCP_INGRESS_PORT     — if set, also boots the in-addon setup/login UI
  *                               on this port (bound to 0.0.0.0 for HA Ingress).
  *                               Default unset; the HA addon sets it to 8099.
+ *   AULA_MCP_INGRESS_ALLOW_IPS — comma-separated peer IPs allowed to reach the
+ *                               setup UI. The HA addon sets it to Supervisor's
+ *                               Ingress proxy (172.30.32.2). Unset = any peer.
  */
 
 import { consoleLogger, silentLogger } from '@aula-mcp/aula-auth';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { streamSSE } from 'hono/streaming';
+import { AulaContext } from './aula-context.ts';
+import { isMcpRequestAuthorized, resolveMcpToken } from './mcp-auth.ts';
+import { pickEvictableSession } from './session-evict.ts';
 import { createMcpApp, type McpApp } from './setup.ts';
 import { createSetupApp } from './setup-ui.ts';
 import { HonoSseTransport } from './sse-transport.ts';
+import { startTokenKeepAlive } from './token-keepalive.ts';
+import { createHttpTracer, resolveTraceFilePath } from './trace-config.ts';
 
 const PORT = Number(process.env.AULA_MCP_PORT ?? 7878);
 const HOST = process.env.AULA_MCP_HOST ?? '127.0.0.1';
@@ -54,6 +72,36 @@ const HOST = process.env.AULA_MCP_HOST ?? '127.0.0.1';
 const logger = process.env.AULA_MCP_LOG === '1' ? consoleLogger('aula-mcp') : silentLogger;
 
 assertSafeBindAddress(HOST);
+
+// Fail loud at boot on a bad trace path, like assertSafeBindAddress: the
+// tracer's writes are fire-and-forget, so a broken path would otherwise drop
+// every entry silently.
+const TRACE_FILE_PATH = resolveTraceFilePath();
+let httpTracer: ReturnType<typeof createHttpTracer>;
+try {
+  httpTracer = createHttpTracer(TRACE_FILE_PATH);
+} catch (err) {
+  process.stderr.write(
+    `AULA_MCP_TRACE_FILE="${TRACE_FILE_PATH}" is not usable: ${(err as Error).message}\n`,
+  );
+  process.exit(2);
+}
+if (httpTracer) {
+  logger.info('aula-mcp.trace_file.enabled', { path: TRACE_FILE_PATH });
+  // Always on stderr, not only with AULA_MCP_LOG: the trace redacts
+  // credentials but keeps every response body, so it is a plaintext copy of
+  // messages and children's data that must not be left on by accident.
+  process.stderr.write(
+    `AULA_MCP_TRACE_FILE is on: ${TRACE_FILE_PATH} receives full Aula responses ` +
+      "(messages, children's data) in plaintext. Unset it and delete the file when done.\n",
+  );
+}
+
+// One AulaContext for every session on both transports. A context owns the
+// token refresh (de-duplicated per context), the AulaClient and its caches;
+// one per session meant each session refreshed and cached on its own and
+// held its own token-file watcher.
+const aulaContext = new AulaContext({ logger, ...(httpTracer ? { tracer: httpTracer } : {}) });
 
 // Streamable HTTP transport.
 //
@@ -82,6 +130,8 @@ interface StreamableHttpSession {
   transport: WebStandardStreamableHTTPServerTransport;
   app: McpApp;
   lastActivityAt: number;
+  /** Requests currently being handled; a busy session is never evicted. */
+  inFlight: number;
 }
 
 const HTTP_MAX_SESSIONS = Math.max(1, Number(process.env.AULA_MCP_HTTP_MAX_SESSIONS ?? 16));
@@ -133,6 +183,18 @@ const app = new Hono();
 
 app.get('/healthz', (c) => c.json({ ok: true, name: 'aula-mcp' }));
 
+// Optional shared secret. /messages is deliberately left out: it is addressed
+// by the random sessionId only an authenticated /sse caller receives.
+const MCP_TOKEN = resolveMcpToken(process.env);
+const requireToken: MiddlewareHandler = async (c, next) => {
+  if (!isMcpRequestAuthorized(c.req.raw, MCP_TOKEN)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  await next();
+};
+app.use('/mcp', requireToken);
+app.use('/sse', requireToken);
+
 async function handleMcp(request: Request): Promise<Response> {
   const sessionId = request.headers.get('mcp-session-id');
 
@@ -155,13 +217,33 @@ async function handleMcp(request: Request): Promise<Response> {
     }
 
     session.lastActivityAt = Date.now();
-    return session.transport.handleRequest(request);
+    session.inFlight++;
+    try {
+      return await session.transport.handleRequest(request);
+    } finally {
+      session.inFlight--;
+      session.lastActivityAt = Date.now();
+    }
   }
 
   // A request without a session ID can only start a new session.
   //
   // We create a fresh McpApp + transport here. The transport itself validates
   // that the request is a valid MCP initialization request.
+  // When the map is full, make room by evicting the least recently active idle
+  // session (its client re-initialises on the next 404) rather than refusing
+  // the client connecting now. Only answer 503 if every session is busy (#179).
+  if (streamableHttpSessions.size >= HTTP_MAX_SESSIONS) {
+    const victim = pickEvictableSession(streamableHttpSessions);
+    if (victim) {
+      logger.info('aula-mcp.http.session_evicted_lru', {
+        sessionId: victim,
+        active: streamableHttpSessions.size,
+        cap: HTTP_MAX_SESSIONS,
+      });
+      await closeHttpSession(victim, 'lru');
+    }
+  }
   if (streamableHttpSessions.size >= HTTP_MAX_SESSIONS) {
     logger.warn('aula-mcp.http.session_rejected_cap', {
       active: streamableHttpSessions.size,
@@ -182,7 +264,7 @@ async function handleMcp(request: Request): Promise<Response> {
 
   let createdSessionId: string | undefined;
 
-  const sessionApp = createMcpApp({ logger });
+  const sessionApp = createMcpApp({ logger, context: aulaContext });
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
@@ -195,6 +277,7 @@ async function handleMcp(request: Request): Promise<Response> {
         transport,
         app: sessionApp,
         lastActivityAt: Date.now(),
+        inFlight: 0,
       });
 
       logger.info('aula-mcp.http.session_initialized', {
@@ -260,9 +343,9 @@ app.delete('/mcp', (c) => handleMcp(c.req.raw));
 
 // Legacy MCP SSE transport — for clients that haven't moved to Streamable HTTP
 // yet, notably Home Assistant's official `mcp` (client) integration. Each
-// GET /sse opens a fresh session: own McpServer instance, own AulaContext,
-// own sessionId. POSTs to /messages?sessionId=… get routed back to the
-// matching session's transport.
+// GET /sse opens a fresh session: own McpServer instance, own sessionId.
+// POSTs to /messages?sessionId=… get routed back to the matching session's
+// transport.
 //
 // The session map is capped + idle-evicted. The MCP server defaults to
 // loopback, but the HA addon exposes it on the LAN, so an unbounded map is
@@ -345,9 +428,8 @@ app.get('/sse', (c) => {
       },
     });
     // McpServer.connect() binds a single transport, so we instantiate a
-    // fresh server per SSE connection. AulaContext is cheap to construct
-    // — it just lazily wraps the shared token store on first call.
-    const sessionApp = createMcpApp({ logger });
+    // fresh server per SSE connection; the AulaContext is shared.
+    const sessionApp = createMcpApp({ logger, context: aulaContext });
     sseSessions.set(sessionId, {
       transport: sseTransport,
       app: sessionApp,
@@ -399,7 +481,19 @@ app.post('/messages', async (c) => {
   return c.body(null, 202);
 });
 
-logger.info('aula-mcp.listening', { host: HOST, port: PORT });
+// Keep the access token renewed in the background so an idle server doesn't
+// let the refresh_token chain go stale. Opt out with AULA_MCP_KEEPALIVE=0.
+if (process.env.AULA_MCP_KEEPALIVE !== '0') {
+  startTokenKeepAlive({ context: aulaContext, logger });
+}
+
+if (!MCP_TOKEN && !['127.0.0.1', '::1', 'localhost'].includes(HOST)) {
+  process.stderr.write(
+    'WARNING: aula-mcp is reachable from the network without AULA_MCP_TOKEN —\n' +
+      "anyone who can reach this port can read your children's Aula data.\n",
+  );
+}
+logger.info('aula-mcp.listening', { host: HOST, port: PORT, auth: MCP_TOKEN ? 'token' : 'none' });
 process.stdout.write(`aula-mcp listening on http://${HOST}:${PORT}/mcp (healthz at /healthz)\n`);
 
 const server = Bun.serve({
@@ -426,6 +520,15 @@ if (INGRESS_PORT_RAW) {
     process.exit(2);
   }
   const setupApp = createSetupApp({ logger });
+  // The setup UI can log out or replace the stored Aula session, so only the
+  // Ingress proxy should reach it. Other add-on containers on the Supervisor
+  // network can connect to 8099 directly, bypassing HA's login. The add-on sets
+  // AULA_MCP_INGRESS_ALLOW_IPS to Supervisor's Ingress address (172.30.32.2);
+  // when unset, any peer is allowed (local docker testing).
+  const ingressAllow = (process.env.AULA_MCP_INGRESS_ALLOW_IPS ?? '')
+    .split(',')
+    .map((ip) => ip.trim())
+    .filter(Boolean);
   setupServer = Bun.serve({
     port: ingressPort,
     // HA Ingress proxies from the Supervisor host *to* this port, so bind on
@@ -436,7 +539,16 @@ if (INGRESS_PORT_RAW) {
     // progress over SSE, and Bun's 10 s default closes it mid-flow. The
     // browser loses the QR refreshes and the login never completes.
     idleTimeout: 240,
-    fetch: setupApp.fetch,
+    fetch: (req, srv) => {
+      if (ingressAllow.length > 0) {
+        const peer = srv.requestIP(req)?.address.replace(/^::ffff:/, '');
+        if (!peer || !ingressAllow.includes(peer)) {
+          logger.warn('aula-mcp.setup_ui.rejected_peer', { peer: peer ?? 'unknown' });
+          return new Response('Forbidden', { status: 403 });
+        }
+      }
+      return setupApp.fetch(req);
+    },
   });
   logger.info('aula-mcp.setup_ui.listening', { port: ingressPort });
   process.stdout.write(

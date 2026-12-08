@@ -315,15 +315,26 @@ async function runLogin(session: LoginSession, store: TokenStore, logger: Logger
 }
 
 function defaultAddonStore(): TokenStore {
-  // Mirror AulaContext's default store path resolution: honour AULA_MCP_DIR
-  // when set (the HA addon's run.sh exports it to /data/aula-mcp), and
-  // otherwise fall back to ~/.config/aula-mcp so non-addon deployments (dev
-  // boxes, VPS) don't try to write into a non-existent /data directory.
+  // Honour AULA_MCP_DIR when set (the add-on's run.sh exports it), and
+  // otherwise fall back to ~/.config/aula-mcp.
   const dir = process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
   return new EncryptedFileTokenStore({
     filePath: join(dir, 'tokens.json'),
     keyFilePath: join(dir, '.key'),
   });
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+/** Directory the login UI tells the user tokens are written to. */
+function tokenStoreLabel(): string {
+  return process.env.AULA_MCP_DIR ?? join(homedir(), '.config', 'aula-mcp');
 }
 
 function renderSetupPage(): string {
@@ -406,7 +417,7 @@ function renderSetupPage(): string {
 
   <details>
     <summary>Hvad sker der her?</summary>
-    <p class="muted">Login-flow'et kører lokalt i din HA-installation. MitID-godkendelsen sker mellem MitID-appen og <code>nemlog-in.mitid.dk</code> — denne side ser kun de OAuth-tokens du får tilbage, og gemmer dem krypteret i <code>/data/aula-mcp/</code>. Tokens forlader ikke din HA.</p>
+    <p class="muted">Login-flow'et kører lokalt i din HA-installation. MitID-godkendelsen sker mellem MitID-appen og <code>nemlog-in.mitid.dk</code> — denne side ser kun de OAuth-tokens du får tilbage, og gemmer dem krypteret i <code>${escapeHtml(tokenStoreLabel())}/</code>. Tokens forlader ikke din HA.</p>
   </details>
 </main>
 

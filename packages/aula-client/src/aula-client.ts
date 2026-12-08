@@ -8,11 +8,12 @@
  *     mid-session (e.g. server returns 410 and we bump).
  *   - **CSRF token from cookie (`Csrfp-Token`)**: lifted from the cookie jar
  *     and sent as `csrfp-token` header on POSTs.
- *   - **Profile context before POSTs**: Aula answers 403 (envelope code 10 /
- *     subCode 23) on every POST method until `profiles.getProfileContext` has
- *     run on the session — that call selects the acting profile server-side.
- *     The CSRF cookie alone does not satisfy it, so `postJson` establishes the
- *     context once per client before its first POST.
+ *   - **Profile context before POSTs and GETs**: Aula answers 403 (envelope
+ *     code 10 / subCode 23) on every POST method, and on GETs such as the
+ *     messaging ones, until `profiles.getProfileContext` has run on the
+ *     session — that call selects the acting profile server-side. The CSRF
+ *     cookie alone does not satisfy it, so `postJson` and `getJsonRaw`
+ *     establish the context once per client before their first call.
  */
 
 import {
@@ -25,6 +26,7 @@ import {
 } from '@aula-mcp/aula-auth';
 import type {
   AulaEnvelope,
+  AulaNotification,
   CalendarEvent,
   DailyOverviewEntry,
   GetCalendarEventsArgs,
@@ -41,8 +43,18 @@ import type {
   ThreadsPage,
   UpdatePresenceTemplateArgs,
 } from './aula-types.ts';
-import { PRESENCE_ACTIVITY_TYPE, type PresenceStatusCode } from './aula-types.ts';
-import { AulaApiError, AulaApiVersionError, AulaStepUpRequiredError } from './errors.ts';
+import {
+  isKnownNotification,
+  PRESENCE_ACTIVITY_TYPE,
+  type PresenceStatusCode,
+} from './aula-types.ts';
+import {
+  AulaApiError,
+  AulaApiVersionError,
+  AulaClientError,
+  AulaStepUpRequiredError,
+} from './errors.ts';
+import { postWebUrl, threadWebUrl } from './web-urls.ts';
 
 export interface AulaClientOptions {
   /** Tokens issued by AulaLoginClient. The access token is added as a query
@@ -61,6 +73,20 @@ export interface AulaClientOptions {
 }
 
 const DEFAULT_API_BASE_HOST = 'https://www.aula.dk';
+
+/** One entry of `consents.getConsentResponses`; only the identity part is read. */
+interface ConsentEntry {
+  institutionProfile?: {
+    id?: number;
+    /** `guardian` | `child`. */
+    role?: string;
+  };
+}
+
+/** GET methods that Aula refuses (HTTP 403) until the profile context is set
+ *  — see ensureProfileContext. Measured for messaging.*; posts.* and
+ *  notifications.* as reported in upstream #109. */
+const NEEDS_PROFILE_CONTEXT = /^(messaging|posts|notifications)\./;
 
 export class AulaClient {
   readonly http: AulaHttpClient;
@@ -271,7 +297,7 @@ export class AulaClient {
     if (opts.pageSize) params.pageSize = String(opts.pageSize);
     const data = await this.getJson<ThreadsData>('messaging.getThreads', params);
     return {
-      threads: data?.threads ?? [],
+      threads: (data?.threads ?? []).map((t) => ({ ...t, webUrl: threadWebUrl(t.id) })),
       page: data?.page ?? opts.page ?? 0,
       hasMorePages: data?.moreMessagesExist ?? false,
     };
@@ -290,7 +316,7 @@ export class AulaClient {
   async getMessagesForThread(
     threadId: number,
     opts: { page?: number } = {},
-  ): Promise<{ subject?: string; messages: ThreadMessage[] }> {
+  ): Promise<{ subject?: string; messages: ThreadMessage[]; sensitive?: boolean }> {
     // Probe-aware version: every OTHER method routes through
     // getJsonRaw / postJson, which call ensureApiVersion() implicitly
     // and end up on the current working version. This
@@ -302,6 +328,7 @@ export class AulaClient {
     // deprecated-version response, surfacing as "410 error" to the
     // agent with no recovery.
     const version = await this.ensureApiVersion();
+    await this.ensureProfileContext('messaging.getMessagesForThread');
     const url = this.apiUrl(version, {
       method: 'messaging.getMessagesForThread',
       threadId: String(threadId),
@@ -335,15 +362,98 @@ export class AulaClient {
     return {
       ...(data.subject ? { subject: data.subject } : {}),
       messages: data.messages ?? [],
+      ...(data.sensitive === true ? { sensitive: true } : {}),
     };
   }
 
   /**
    * `notifications.getNotificationsForActiveProfile` — what's unread.
-   * Returns the raw `data` field; agents can format the shape they need.
+   *
+   * Aula has more event types than we've typed, so entries can be
+   * `UnknownNotification`; narrow with `isKnownNotification` before reading
+   * type-specific fields.
    */
-  async getNotifications(): Promise<unknown> {
-    return this.getJson<unknown>('notifications.getNotificationsForActiveProfile');
+  async getNotifications(): Promise<AulaNotification[]> {
+    const list = await this.getJson<AulaNotification[]>(
+      'notifications.getNotificationsForActiveProfile',
+    );
+    // Hand anything that isn't the array we've seen straight back, as before:
+    // the CLI's asArray tolerates other nestings and this shouldn't start throwing.
+    if (!Array.isArray(list)) return list;
+    return list.map((n) =>
+      isKnownNotification(n) && n.notificationEventType === 'PostSharedWithMe'
+        ? { ...n, webUrl: postWebUrl(n.postId) }
+        : n,
+    );
+  }
+
+  /**
+   * Every institution-profile id for the logged-in guardian — guardians first,
+   * then children, across all institutions — from `consents.getConsentResponses`.
+   *
+   * This is what `getPosts` needs as `institutionProfileIds`: unscoped, Aula
+   * answers 200 with an empty feed. `profiles.getProfilesByLogin` is no
+   * substitute, it omits club (Klub/SFO) children that only the consent list
+   * carries. Only the logged-in user's own profiles appear, so the other
+   * parent can never leak in.
+   */
+  async getFamilyInstitutionProfileIds(): Promise<number[]> {
+    // Like the messaging/posts/notifications reads, this 403s on a client that
+    // hasn't activated the guardian profile yet (checked on a live account).
+    await this.ensureProfileContext('consents.getConsentResponses');
+    // rawRequest unwraps the Aula envelope to `.data`, so this is normally the
+    // entry array itself; accept the wrapped shape too.
+    const raw = (await this.rawRequest('consents.getConsentResponses', {
+      returnOnlyPendingConsentResponses: 'false',
+    })) as ConsentEntry[] | { data?: ConsentEntry[] } | null;
+    const entries = Array.isArray(raw) ? raw : (raw?.data ?? []);
+
+    const guardianIds: number[] = [];
+    const childIds: number[] = [];
+    for (const { institutionProfile: ip } of entries) {
+      if (!ip?.id) continue;
+      (ip.role === 'guardian' ? guardianIds : childIds).push(ip.id);
+    }
+    if (guardianIds.length === 0) {
+      throw new AulaClientError(
+        'getFamilyInstitutionProfileIds: consents.getConsentResponses returned no guardian ' +
+          'profile to authorize the request.',
+      );
+    }
+    return [...new Set([...guardianIds, ...childIds])];
+  }
+
+  /**
+   * `groups.getGroupsByContext` — classes and groups the given children belong to.
+   * `childInstitutionProfileIds` are institution-profile ids (the `id` on a child
+   * in the discover manifest). Returns the raw `data` field.
+   */
+  async getGroups(childInstitutionProfileIds: number[]): Promise<unknown> {
+    const params = new URLSearchParams({ method: 'groups.getGroupsByContext' });
+    for (const id of childInstitutionProfileIds) {
+      params.append('childInstitutionProfileIds[]', String(id));
+    }
+    return this.getJsonRaw<unknown>(params);
+  }
+
+  /**
+   * `profiles.getContactlist` — members of one group (e.g. a class). Pages are
+   * 1-based. Returns the raw `data` field.
+   */
+  async getContactList(opts: {
+    groupId: number;
+    filter?: string;
+    page?: number;
+  }): Promise<unknown> {
+    const params = new URLSearchParams({
+      method: 'profiles.getContactlist',
+      groupId: String(opts.groupId),
+      filter: opts.filter ?? 'child',
+      field: 'name',
+      order: 'asc',
+      page: String(opts.page ?? 1),
+    });
+    return this.getJsonRaw<unknown>(params);
   }
 
   /**
@@ -364,7 +474,12 @@ export class AulaClient {
     for (const id of opts.institutionProfileIds ?? []) {
       params.append('institutionProfileIds[]', String(id));
     }
-    return this.getJsonRaw<PostsData>(params);
+    const data = await this.getJsonRaw<PostsData>(params);
+    if (!data?.posts) return data;
+    return {
+      ...data,
+      posts: data.posts.map((p) => (p.id == null ? p : { ...p, webUrl: postWebUrl(p.id) })),
+    };
   }
 
   /**
@@ -394,6 +509,24 @@ export class AulaClient {
     return this.postJson<unknown>(
       'messaging.setLastReadMessage',
       JSON.stringify({ threadId, messageId, commonInboxId: null, otpInboxId: null }),
+    );
+  }
+
+  /**
+   * `messaging.reply` — post a reply into an existing thread of the guardian's
+   * personal inbox. `html` is the message body as Aula stores it (HTML).
+   * Request shape from the reverse-engineered app (eisbaw/aulalibre); it has not
+   * been verified against a live account.
+   */
+  async replyToThread(threadId: number, html: string): Promise<unknown> {
+    return this.postJson<unknown>(
+      'messaging.reply',
+      JSON.stringify({
+        threadId,
+        message: { text: html, attachmentIds: [] },
+        commonInboxId: null,
+        bundleId: null,
+      }),
     );
   }
 
@@ -432,6 +565,8 @@ export class AulaClient {
 
   /** GET with a manually-built params object (allows array fields like `childIds[]`). */
   async getJsonRaw<T>(params: URLSearchParams): Promise<T | undefined> {
+    const method = params.get('method') ?? '';
+    if (NEEDS_PROFILE_CONTEXT.test(method)) await this.ensureProfileContext(method);
     const send = (version: number) => {
       params.set('access_token', this.tokens.access_token);
       return this.http.request(`${this.apiBaseHost}/api/v${version}/?${params.toString()}`, {
@@ -444,24 +579,41 @@ export class AulaClient {
   /** POST JSON body to an Aula API method. Sets CSRF header from cookie jar. */
   async postJson<T>(method: string, body: string): Promise<T | undefined> {
     const version = await this.ensureApiVersion();
-    // Aula rejects every POST method with HTTP 403 (envelope code 10 /
-    // subCode 23) until `profiles.getProfileContext` has run on the session —
-    // it is what selects the acting profile server-side. A process that
-    // restores tokens from the store has never called it, so the first POST
-    // of the process fails. The Csrfp-Token cookie is NOT sufficient on its
-    // own: `profiles.getProfilesByLogin` sets the cookie and the POST still
-    // 403s; only getProfileContext clears it. Establish it once per client.
-    // Memoised, not a bare boolean: concurrent POSTs (an agent calling two
-    // calendar tools at once) would all observe the flag as false and race
-    // ahead of the in-flight context call, so some still 403. Sharing one
-    // promise makes every caller wait for the same bootstrap.
+    await this.ensureProfileContext(method);
+    const send = async (v: number) => {
+      const params = new URLSearchParams({ method, access_token: this.tokens.access_token });
+      const url = `${this.apiBaseHost}/api/v${v}/?${params.toString()}`;
+      const csrf = await this.http.jar.getCookieValue(url, 'Csrfp-Token');
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (csrf) headers['csrfp-token'] = csrf;
+      return this.http.request(url, { method: 'POST', headers, body });
+    };
+    return this.parseEnvelope<T>(await send(version), send);
+  }
+
+  /**
+   * Aula rejects every POST method, and GETs such as the messaging ones, with
+   * HTTP 403 (envelope code 10 / subCode 23) until `profiles.getProfileContext`
+   * has run on the session — it is what selects the acting profile
+   * server-side. A process that restores tokens from the store has never
+   * called it, so the first call of the process fails. The Csrfp-Token
+   * cookie is NOT sufficient on its own: `profiles.getProfilesByLogin` sets
+   * the cookie and the call still 403s; only getProfileContext clears it.
+   * Establish it once per client: a token refresh builds a new client, and
+   * the new access token needs its own activation.
+   * Memoised, not a bare boolean: concurrent calls (an agent calling two
+   * tools at once) would all observe the flag as false and race ahead of the
+   * in-flight context call, so some still 403. Sharing one promise makes
+   * every caller wait for the same bootstrap.
+   */
+  private async ensureProfileContext(method: string): Promise<void> {
     if (!this.profileContextPromise) {
       this.logger.debug('aula.api.profile_context_bootstrap', { method });
       this.profileContextPromise = this.getProfileContext().then(
         () => undefined,
         (e: unknown) => {
-          // Best-effort: let the POST run and surface Aula's own error rather
-          // than this one, but clear the memo so the next POST retries instead
+          // Best-effort: let the call run and surface Aula's own error rather
+          // than this one, but clear the memo so the next call retries instead
           // of inheriting a bootstrap that never actually happened.
           this.profileContextPromise = undefined;
           this.logger.warn('aula.api.profile_context_bootstrap_failed', {
@@ -472,15 +624,6 @@ export class AulaClient {
       );
     }
     await this.profileContextPromise;
-    const send = async (v: number) => {
-      const params = new URLSearchParams({ method, access_token: this.tokens.access_token });
-      const url = `${this.apiBaseHost}/api/v${v}/?${params.toString()}`;
-      const csrf = await this.http.jar.getCookieValue(url, 'Csrfp-Token');
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
-      if (csrf) headers['csrfp-token'] = csrf;
-      return this.http.request(url, { method: 'POST', headers, body });
-    };
-    return this.parseEnvelope<T>(await send(version), send);
   }
 
   /**

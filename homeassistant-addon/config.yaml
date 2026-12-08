@@ -1,5 +1,5 @@
 name: aula-mcp (lasne)
-version: "1.6.2-lasne.1"
+version: "1.9.0-lasne.1"
 slug: aula_mcp_lasne
 description: >-
   MCP server for the Danish school platform Aula (lasne fork). MitID
@@ -44,9 +44,13 @@ panel_icon: mdi:school
 panel_title: aula-mcp (lasne)
 options:
   aula_mcp_key: ""
+  mcp_token: ""
   log: false
   allow_remote: true
+  include_sensitive: false
 schema:
   aula_mcp_key: "password?"
+  mcp_token: "password?"
   log: bool
   allow_remote: bool
+  include_sensitive: bool

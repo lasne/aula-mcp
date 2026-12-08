@@ -1,4 +1,9 @@
 # aula-mcp i Home Assistant
+<!-- lasne-fork-ha:begin -->
+
+> **Fork: aula-mcp (lasne).** Add-on'en hedder `aula-mcp (lasne)` (slug `aula_mcp_lasne`) og bygges fra dette repo. Den levende MitID-session ligger på `/data/aula-mcp`, ikke som den levende kopi i `/config/aula-mcp`. En bundle dér importeres kun når `/data` ingen `tokens.json` har. Skriv-værktøjer er slået fra. Sæt `mcp_token` og tilføj `?token=` på MCP-URL'en. Følsomme beskeder er skjult, medmindre `include_sensitive` er slået til. Stop upstream-add-on'en hvis den kører — begge vil have port 7878. Se [FORK.md](../FORK.md).
+
+<!-- lasne-fork-ha:end -->
 
 End-to-end-guide til at få Aula til at tale med HA's **Assist**-stemmeassistent.
 Når det her er sat op, kan du spørge ind på dansk (med stemme eller skrift) og
@@ -147,10 +152,16 @@ sender de værktøjer aula-mcp eksponerer videre til den konversationsagent
 
 1. Settings → **Devices & Services** → **Add Integration**.
 2. Søg efter **Model Context Protocol** → vælg den.
-3. **SSE Server URL:** `http://homeassistant.local:7878/sse`
+3. **SSE Server URL:** `http://homeassistant.local:7878/sse?token=<mcp_token>`
+   - Sæt add-on-optionen `mcp_token` til en lang tilfældig streng
+     (`openssl rand -hex 24`) og brug den samme værdi her. Uden den kan
+     enhver på netværket kalde værktøjerne, når `allow_remote` er til.
+     Udelad `?token=` kun hvis `mcp_token` er tom.
    - Hvis din HA ikke svarer på `homeassistant.local` (statisk IP, anden
-     hostname): brug HA's IP-adresse, fx `http://192.168.1.50:7878/sse`.
+     hostname): brug HA's IP-adresse, fx `http://192.168.1.50:7878/sse?token=…`.
 4. **Submit**. HA opdager `aula.*`-værktøjerne automatisk.
+   Beskeder Aula har markeret følsomme holdes ude, medmindre
+   `include_sensitive` er slået til i add-on'en.
 
 Tjek at det virker: Settings → Devices & Services → klik på **Model Context
 Protocol** integrationen. Du burde se en liste med værktøjer som
@@ -305,7 +316,7 @@ Klik **Start login** igen.
 
 ## Næste skridt
 
-- [README.md](../README.md) — hovedguide, CLI-kommandoer, arkitektur.
+- [README.md](../README.md) — overblik og principper. CLI: [cli.md](./cli.md), konfiguration: [configuration.md](./configuration.md).
 - [homeassistant-addon/README.md](../homeassistant-addon/README.md) —
   add-on-specifikke detaljer + opsætning.
 - [docs/architecture.md](./architecture.md) — hvordan auth-laget, MCP-laget
