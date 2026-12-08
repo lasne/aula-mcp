@@ -19,6 +19,7 @@ import {
   type StoredTokenRecord,
   silentLogger,
   type TokenStore,
+  type WireTracer,
   withFreshTokens,
 } from '@aula-mcp/aula-auth';
 import {
@@ -35,6 +36,10 @@ import {
 export interface AulaContextOptions {
   store?: TokenStore;
   logger?: Logger;
+  /** Wire tracer for every HTTP exchange this context makes; see trace-config.ts. */
+  tracer?: WireTracer;
+  /** Override the HTTP client (tests). */
+  http?: AulaHttpClient;
 }
 
 export class AulaContext {
@@ -45,21 +50,32 @@ export class AulaContext {
   // explicitly assign `undefined` to invalidate the cache (the strict
   // `exactOptionalPropertyTypes` flag forbids `field = undefined` on `T?`).
   private clientPromise: Promise<AulaClient> | undefined;
-  private widgetManagerPromise: Promise<WidgetTokenManager> | undefined;
+  /** Bound to the client it was built with: the manager calls
+   *  aulaToken.getAulaToken through that client, and getClient() builds a
+   *  new one when the access token expires (#164). */
+  private cachedWidgetManager: { client: AulaClient; manager: WidgetTokenManager } | undefined;
   private cachedRecord: StoredTokenRecord | undefined;
   /** Guardian user-id from getProfileContext. Used as the
    *  sessionId/sessionUUID/sessionuuid parameter by the third-party
    *  integrations. Stored as string — Aula returns either a numeric id
    *  or an opaque alphanumeric token; we treat it as opaque to match
-   *  upstream Python's `str(child["userId"])` handling. */
-  private cachedGuardianUserId: string | undefined;
+   *  upstream Python's `str(child["userId"])` handling.
+   *
+   *  Bound to the client it was fetched with, like the widget manager —
+   *  see getGuardianUserId. */
+  private cachedGuardian: { client: AulaClient; userId: string } | undefined;
   private tokenFileWatcher: FSWatcher | undefined;
   private tokenFileChangeDebounce: NodeJS.Timeout | undefined;
 
   constructor(options: AulaContextOptions = {}) {
     this.store = options.store ?? defaultStore();
     this.logger = options.logger ?? silentLogger;
-    this.http = new AulaHttpClient({ logger: this.logger });
+    this.http =
+      options.http ??
+      new AulaHttpClient({
+        logger: this.logger,
+        ...(options.tracer ? { tracer: options.tracer } : {}),
+      });
     this.watchTokenFile();
   }
 
@@ -138,24 +154,50 @@ export class AulaContext {
       this.logger.info('aula-context.token_expired_invalidating');
       this.clientPromise = undefined;
     }
-    if (!this.clientPromise) {
-      this.clientPromise = this.buildClient().catch((err: unknown) => {
-        // On failure, clear the cached promise so the next call retries
-        // rather than re-throwing the same stale rejection forever.
-        this.clientPromise = undefined;
-        throw err;
-      });
-    }
+    if (!this.clientPromise) this.clientPromise = this.startBuild();
     return this.clientPromise;
+  }
+
+  /**
+   * Renew the access token if it has less than `seconds` left. Used by the
+   * background keep-alive so the process has a single refresh path: the
+   * renewal goes through the same `clientPromise` as tool calls, so the two
+   * never spend the same refresh token. Resolves to true when it renewed.
+   * No stored login is not an error here; it resolves to false.
+   */
+  async refreshIfExpiringWithin(seconds: number): Promise<boolean> {
+    if (!this.clientPromise && !this.cachedRecord && !(await this.store.load())) return false;
+    // Wait for (or start) the shared build so a refresh already in flight is
+    // reused rather than raced.
+    // getClient() sets clientPromise synchronously; compare against that, not
+    // the async wrapper it returns.
+    const pending = this.getClient();
+    const current = this.clientPromise;
+    await pending;
+    // Someone invalidated and rebuilt while we waited; that build refreshes.
+    if (this.clientPromise !== current) return false;
+    if (!this.cachedRecord || !isTokenExpired(this.cachedRecord.tokens, seconds)) return false;
+    this.clientPromise = this.startBuild(seconds);
+    await this.clientPromise;
+    return true;
+  }
+
+  private startBuild(refreshBufferSeconds?: number): Promise<AulaClient> {
+    return this.buildClient(refreshBufferSeconds).catch((err: unknown) => {
+      // On failure, clear the cached promise so the next call retries
+      // rather than re-throwing the same stale rejection forever.
+      this.clientPromise = undefined;
+      throw err;
+    });
   }
 
   /** Drop all cached state. Useful for tests; also called when an upstream
    *  401/403 indicates the server's view of our tokens is wrong. */
   invalidate(): void {
     this.clientPromise = undefined;
-    this.widgetManagerPromise = undefined;
+    this.cachedWidgetManager = undefined;
     this.cachedRecord = undefined;
-    this.cachedGuardianUserId = undefined;
+    this.cachedGuardian = undefined;
   }
 
   /**
@@ -166,24 +208,32 @@ export class AulaContext {
    * Per Python `client.py:670/757` — the integration calls fail without it.
    * Aula returns this as either a number or an opaque alphanumeric token;
    * we coerce to string and pass through verbatim.
+   *
+   * Cached per client, not once per context: getProfileContext also
+   * activates the guardian profile for the access token it is called with,
+   * so a new client (after a token refresh) must make the call again.
    */
   async getGuardianUserId(): Promise<string> {
-    if (this.cachedGuardianUserId !== undefined) return this.cachedGuardianUserId;
     const client = await this.getClient();
+    if (this.cachedGuardian?.client === client) return this.cachedGuardian.userId;
     const ctx = await client.getProfileContext('guardian');
     if (ctx.userId == null || ctx.userId === '') {
       throw new Error('profiles.getProfileContext returned no userId');
     }
-    this.cachedGuardianUserId = String(ctx.userId);
-    return this.cachedGuardianUserId;
+    const userId = String(ctx.userId);
+    this.cachedGuardian = { client, userId };
+    return userId;
   }
 
+  /** Rebuilt whenever getClient() returns a new client. The token-file
+   *  watcher's invalidate() used to hide the stale manager, but it does not
+   *  fire on every setup (bind mounts, keychain store) — #164. */
   async getWidgetManager(): Promise<WidgetTokenManager> {
-    if (!this.widgetManagerPromise) {
-      this.widgetManagerPromise = (async () =>
-        new WidgetTokenManager({ client: await this.getClient() }))();
+    const client = await this.getClient();
+    if (this.cachedWidgetManager?.client !== client) {
+      this.cachedWidgetManager = { client, manager: new WidgetTokenManager({ client }) };
     }
-    return this.widgetManagerPromise;
+    return this.cachedWidgetManager.manager;
   }
 
   async getEasyIq(): Promise<EasyIqClient> {
@@ -221,7 +271,7 @@ export class AulaContext {
     return this.cachedRecord;
   }
 
-  private async buildClient(): Promise<AulaClient> {
+  private async buildClient(refreshBufferSeconds?: number): Promise<AulaClient> {
     // Plain refresh_token grant. The scaarup/aula HA integration has
     // proven empirically that Aula's OAuth server preserves the
     // `aula-sensitive` scope through refresh_token grants — HA reads
@@ -241,6 +291,7 @@ export class AulaContext {
       store: this.store,
       http: this.http,
       logger: this.logger,
+      ...(refreshBufferSeconds !== undefined ? { refreshBufferSeconds } : {}),
     });
     this.cachedRecord = record;
     return new AulaClient({ tokens: record.tokens, http: this.http, logger: this.logger });

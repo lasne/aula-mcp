@@ -1,6 +1,8 @@
 ## Summary
 
-`Casperjuel/aula-mcp` `main` (`__SHA__`) does not merge cleanly into this fork. This branch is upstream `main`. GitHub will report the conflicts. Do not merge it while they remain, and do not take upstream's add-on name, slug, or token path when resolving `homeassistant-addon/config.yaml`.
+`Casperjuel/aula-mcp` `main` (`__SHA__`) does not merge cleanly into this fork, and the conflict is outside the files `apply-fork.ts` can rebuild. This branch is upstream `main`. GitHub will report the conflicts. Do not merge it while they remain, and do not take upstream's add-on name, slug, or token path when resolving `homeassistant-addon/config.yaml`.
+
+The sync already takes upstream and reapplies the overlay for `config.yaml`, `run.sh`, the Dockerfile, `build.yaml`, `repository.yaml`, `README.md`, and `docs/home-assistant.md`. A conflict listed below is a file that overlay does not own.
 
 After the conflicts are resolved:
 

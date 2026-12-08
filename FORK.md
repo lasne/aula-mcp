@@ -2,29 +2,44 @@
 
 This is [lasne/aula-mcp](https://github.com/lasne/aula-mcp), Lasse's fork of [Casperjuel/aula-mcp](https://github.com/Casperjuel/aula-mcp). Home Assistant installs the add-on `aula-mcp (lasne)` from this repository and rebuilds the image when `version` in [`homeassistant-addon/config.yaml`](homeassistant-addon/config.yaml) changes.
 
-The npm package version follows upstream. The add-on version is separate, so Supervisor can see an update without waiting for an upstream add-on release.
+The npm package version follows upstream. The add-on version is separate, so Supervisor can see an update without waiting for an upstream add-on release. The add-on is currently `1.9.0-lasne.1` (upstream package [v1.9.0](https://github.com/Casperjuel/aula-mcp/releases/tag/v1.9.0)).
 
 ## What differs from upstream
 
 - **Separate add-on.** Name `aula-mcp (lasne)`, slug `aula_mcp_lasne`, panel title and `url` point here. It does not replace upstream's `aula_mcp` entry. Stop the other add-on if it is installed; both publish host port 7878. The image clones `https://github.com/lasne/aula-mcp.git` (`AULA_MCP_REPO` in `homeassistant-addon/build.yaml` and the Dockerfile).
-- **MitID session on `/data`.** Upstream v1.6.2 ([#123](https://github.com/Casperjuel/aula-mcp/pull/123)) pins the `homeassistant_config` mount at `/config` and stores tokens at `/config/aula-mcp`. This fork keeps that mount pin, and keeps the live session on the add-on volume `/data/aula-mcp`, which is where the installed add-on already saved it. A bundle at host `/config/aula-mcp` is imported when `/data` has no `tokens.json`. Logout stays logged out until that bundle's fingerprint changes.
-- **Read-only tools.** `AULA_MCP_WRITE` and `AULA_MCP_RAW` are unset, so these tools are not registered: `aula.presence.set_template`, `aula.presence.report_sick`, `aula.messages.mark_read`, `aula.raw_request`.
-- **Add-on version** is `<upstream package>-lasne.<n>` (currently `1.6.2-lasne.1`). Supervisor compares versions with AwesomeVersion. That string is semver, and it is newer than the installed `1.1.0`. A hyphen suffix on the same `major.minor.patch` sorts *below* the plain release, so the counter stays on `-lasne.N` and moves to `<next release>-lasne.1` when upstream releases.
+- **MitID session on `/data`.** Upstream pins the `homeassistant_config` mount at `/config` and stores tokens at `/config/aula-mcp`. This fork keeps that mount pin, and keeps the live session on the add-on volume `/data/aula-mcp`, which is where the installed add-on already saved it. The copy logic is [`homeassistant-addon/fork-persist.sh`](homeassistant-addon/fork-persist.sh). A bundle at host `/config/aula-mcp` (or `/homeassistant/aula-mcp`) is imported when `/data` has no `tokens.json`. Logout stays logged out until that bundle's fingerprint changes.
+- **Read-only tools.** `AULA_MCP_WRITE` and `AULA_MCP_RAW` are unset, so these tools are not registered: `aula.presence.set_template`, `aula.presence.report_sick`, `aula.messages.mark_read`, `aula.messages.reply`, `aula.raw_request`.
+- **Setup UI path.** The login page names the directory from `AULA_MCP_DIR` instead of a hardcoded `/config/aula-mcp/`.
+- **Add-on version** is `<upstream package>-lasne.<n>` (currently `1.9.0-lasne.1`). Supervisor compares versions with AwesomeVersion. A hyphen suffix on the same `major.minor.patch` sorts *below* the plain release, so the counter stays on `-lasne.N` and moves to `<next release>-lasne.1` when upstream releases.
+
+Upstream behavior this fork now ships, unchanged:
+
+- Optional `mcp_token` → `AULA_MCP_TOKEN` on `/mcp` and `/sse` ([#175](https://github.com/Casperjuel/aula-mcp/pull/175)). Empty still means the port is open.
+- One shared `AulaContext` for every MCP session ([#136](https://github.com/Casperjuel/aula-mcp/pull/136)): one token refresh, one client, one cache, one token-file watcher.
+- Messages Aula marks sensitive are withheld unless `include_sensitive` is on ([#186](https://github.com/Casperjuel/aula-mcp/pull/186)).
+- The setup UI on port 8099 accepts only `AULA_MCP_INGRESS_ALLOW_IPS` (the add-on sets Supervisor's Ingress proxy, `172.30.32.2`).
 
 ## Staying current
 
-[`.github/workflows/upstream-sync.yml`](.github/workflows/upstream-sync.yml) runs every Monday at 06:15 UTC, and when started by hand (`workflow_dispatch`). It merges `Casperjuel/aula-mcp` `main` and bumps the add-on version.
+[`.github/workflows/upstream-sync.yml`](.github/workflows/upstream-sync.yml) runs every Monday at 06:15 UTC, and when started by hand (`workflow_dispatch`). It merges `Casperjuel/aula-mcp` `main`, reapplies the fork overlay, bumps the add-on version, and runs typecheck, lint, and tests.
 
-- A clean merge is opened as a pull request. The workflow runs typecheck, lint, and tests, then merges with a **merge commit** when they pass. A push from the workflow token does not start the separate CI workflow.
-- A merge with conflicts is opened as a pull request and **not** merged. Resolve it by hand. Keep the slug, the `/data` token store, and the read-only defaults, then run `bun homeassistant-addon/bump-addon-version.ts`.
-- The add-on tests refuse a tree that drops the fork slug, points `AULA_MCP_DIR` at `/config/aula-mcp`, or exports `AULA_MCP_WRITE`. A sync that fails those tests is left open.
+Patches that would otherwise conflict live in [`homeassistant-addon/apply-fork.ts`](homeassistant-addon/apply-fork.ts). The workflow takes upstream's copy of these files when they conflict, then runs that script:
+
+- `homeassistant-addon/config.yaml` — name, slug, url, panel title (version is bumped afterwards; new upstream options are kept)
+- `homeassistant-addon/run.sh` — `/data` token dir, source of `fork-persist.sh`, no `AULA_MCP_WRITE` / `AULA_MCP_RAW`. Upstream's env handling (`mcp_token`, `include_sensitive`, ingress allow-list) stays
+- `homeassistant-addon/Dockerfile` and `build.yaml` — clone this fork, copy `fork-persist.sh` into the image
+- `repository.yaml` — fork identity
+- `README.md` — a short fork banner
+- `docs/home-assistant.md` — install URLs, the token-store paragraph, a fork callout. Issue links stay on upstream
+- `homeassistant-addon/README.md` — install URLs only. The rest of that file is written for this fork; a conflict keeps our copy
+
+These files are kept on conflict (`git checkout --ours`): `FORK.md`, the add-on changelog, `fork-persist.sh`, `apply-fork.ts` and its test, `persist.test.ts`, the version-bump scripts, and this workflow. A conflict in any other file is pushed as a pull request and **not** merged.
+
+- A clean result is opened as a pull request. The workflow runs typecheck, lint, and tests, then merges with a **merge commit** when they pass. A push from the workflow token does not start the separate CI workflow.
+- The add-on tests refuse a tree that drops the fork slug, points `AULA_MCP_DIR` at `/config/aula-mcp`, exports `AULA_MCP_WRITE`, or drifts from `apply-fork.ts`. A sync that fails those tests is left open.
 
 ## More than one MCP client
 
-Upstream already accepts concurrent MCP sessions. [#79](https://github.com/Casperjuel/aula-mcp/pull/79) (released in v1.5.0) gives each Streamable HTTP client its own transport, keyed by `Mcp-Session-Id`, with a cap of 16 and a 5 minute idle sweep. Legacy `/sse` sessions are separate and capped the same way. Home Assistant's MCP integration uses `/sse`. A second client can call `http://<home-assistant>:7878/mcp` at the same time.
+Upstream accepts concurrent MCP sessions. Each Streamable HTTP client has its own transport, keyed by `Mcp-Session-Id`, with a cap of 16 and a 5 minute idle sweep. When the cap is full, the least recently active idle session is evicted. Legacy `/sse` sessions are separate and capped the same way. Home Assistant's MCP integration uses `/sse`. A second client can call `http://<home-assistant>:7878/mcp` at the same time.
 
-Those sessions do not share one Aula client. Each `createMcpApp()` builds its own `AulaContext`: own token refresh, own `AulaClient`, own caches, own watcher on the token file. [PR #136](https://github.com/Casperjuel/aula-mcp/pull/136) (open, not merged; from issue [#125](https://github.com/Casperjuel/aula-mcp/issues/125)) would share one context. It is not in this fork. Two sessions that refresh at the same moment can both present the same refresh token; if Aula rotates it, the second refresh can fail. The author of that PR described it as reasoned from the code, not as a failure they had seen. Access tokens last on the order of an hour, and refresh is de-duplicated inside one context, so two household clients are usable. The sharp edge is both of them calling Aula in the minute the access token expires.
-
-Closing a session does not call `AulaContext.dispose()`, so the token-file watcher for a finished session stays until the process exits. The session cap limits how many are active, not how many watchers have been left behind over a long uptime.
-
-The HTTP server does not check an `Authorization` bearer. `AULA_MCP_KEY` is the key for the token file, not an API key. With `allow_remote: true` (the add-on default), any device that can open port 7878 can call the tools. A second app sending the same bearer is not authenticated by this server; it is simply another client of an open port.
+Those sessions share one `AulaContext` ([#136](https://github.com/Casperjuel/aula-mcp/pull/136)). Token refresh is de-duplicated, and there is one watcher on the token file. That is safe for one Aula login. It is the wrong shape for two logins: a second account must not see the first account's tokens, cookies, or cached profile. `AULA_MCP_TOKEN` is a shared secret for the HTTP port, not a per-user login.

@@ -68,8 +68,8 @@ RUN git clone --depth 1 --branch "${AULA_MCP_REF}" \
 
 RUN pnpm install --frozen-lockfile
 
-COPY run.sh /run.sh
-RUN chmod +x /run.sh
+COPY run.sh fork-persist.sh /
+RUN chmod +x /run.sh /fork-persist.sh
 
 EXPOSE 7878
 

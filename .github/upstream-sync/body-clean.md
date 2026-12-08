@@ -9,5 +9,7 @@ When the checks pass, this pull request is merged with a merge commit. It is not
 Fork defaults the add-on tests still require:
 
 - slug `aula_mcp_lasne`, image cloned from `lasne/aula-mcp`
-- MitID tokens on `/data/aula-mcp`
+- MitID tokens on `/data/aula-mcp` (`fork-persist.sh`, reapplied by `apply-fork.ts`)
 - `AULA_MCP_WRITE` and `AULA_MCP_RAW` unset
+
+Files both sides edit are taken from upstream when they conflict, then `bun homeassistant-addon/apply-fork.ts` puts the fork behavior back. See `FORK.md`.

@@ -147,10 +147,14 @@ describe('add-on image wiring', () => {
     const run = await readFile(RUN, 'utf8');
     expect(run).toContain('TOKEN_DIR=/data/aula-mcp');
     expect(run).toContain('export AULA_MCP_DIR="$TOKEN_DIR"');
+    expect(run).toContain('fork-persist.sh');
     expect(run).toContain('/config/aula-mcp');
     expect(run).toContain('/homeassistant/aula-mcp');
+    expect(run).toContain('AULA_MCP_TOKEN');
+    expect(run).toContain('AULA_MCP_SENSITIVE');
     expect(run).not.toContain('AULA_MCP_DIR="/config/aula-mcp"');
     expect(run).not.toMatch(/^\s*(export )?AULA_MCP_WRITE=/m);
+    expect(run).not.toContain('migrate_aula_tokens()');
   });
 
   test('clones this fork rather than upstream', async () => {
@@ -158,6 +162,7 @@ describe('add-on image wiring', () => {
     const build = await readFile(join(import.meta.dir, 'build.yaml'), 'utf8');
     expect(dockerfile).toContain('ARG AULA_MCP_REPO=https://github.com/lasne/aula-mcp.git');
     expect(dockerfile).toContain(`"\${AULA_MCP_REPO}"`);
+    expect(dockerfile).toContain('COPY run.sh fork-persist.sh /');
     expect(dockerfile).not.toMatch(/git clone[\s\S]*Casperjuel/);
     expect(build).toContain('AULA_MCP_REPO: "https://github.com/lasne/aula-mcp.git"');
     expect(build).not.toMatch(/AULA_MCP_REPO:.*Casperjuel/);
@@ -176,8 +181,14 @@ describe('add-on image wiring', () => {
     expect(version).toMatch(/^\d+\.\d+\.\d+-lasne\.\d+$/);
     expect(config).toContain('url: "https://github.com/lasne/aula-mcp"');
     expect(config).toContain('aula_mcp_key: "password?"');
+    expect(config).toContain('mcp_token: "password?"');
     expect(config).toContain('log: bool');
     expect(config).toContain('allow_remote: bool');
+    expect(config).toContain('include_sensitive: bool');
+    const readme = await readFile(join(import.meta.dir, 'README.md'), 'utf8');
+    for (const key of ['aula_mcp_key', 'mcp_token', 'log', 'allow_remote', 'include_sensitive']) {
+      expect(readme).toContain(`\`${key}\``);
+    }
     expect(config).toContain('type: homeassistant_config');
     expect(config).toContain('read_only: false');
     expect(config).toContain('path: /config');

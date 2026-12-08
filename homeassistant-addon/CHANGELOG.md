@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0-lasne.1
+
+- Merge upstream [v1.9.0](https://github.com/Casperjuel/aula-mcp/releases/tag/v1.9.0) and bump the add-on so Home Assistant offers an update.
+- Fork defaults stay: tokens on `/data/aula-mcp`, write and raw tools off, image built from this fork. A session already in `/data/aula-mcp` is not moved.
+- New add-on options from upstream: `mcp_token` (shared secret for port 7878; add `?token=` to the MCP URL) and `include_sensitive` (default off — sensitive Aula messages stay out of the AI).
+- MCP sessions on this process share one Aula login (upstream #136). The setup UI on port 8099 accepts only Home Assistant's Ingress proxy.
+
 ## 1.6.2-lasne.1
 
 - Merge upstream [v1.6.2](https://github.com/Casperjuel/aula-mcp/releases/tag/v1.6.2): Uint8Array request bodies are copied onto an `ArrayBuffer`, and Home Assistant's config directory is mounted at `/config`.

@@ -5,13 +5,15 @@ name: Upstream sync
 # and, after typecheck, lint, and tests, is merged with a merge commit so
 # the next run does not replay the same upstream commits.
 #
-# A merge that conflicts is pushed as a pull request and left open.
+# A merge that conflicts only in the fork overlay is resolved by taking
+# upstream and running homeassistant-addon/apply-fork.ts. Any other conflict
+# is pushed as a pull request and left open.
 # Pushes made with this workflow's token do not start ci.yml, so the checks
 # run here before a clean sync is merged.
 
 on:
   schedule:
-    - cron: '15 6 * * 1'
+    - cron: "15 6 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -34,12 +36,24 @@ jobs:
           ref: main
 
       - name: Fetch upstream
+        id: fetch
         run: |
           git remote add upstream https://github.com/Casperjuel/aula-mcp.git
           git fetch upstream main --tags
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "status=uptodate" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=behind" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.fetch.outputs.status == 'behind'
+        with:
+          bun-version: latest
 
       - name: Merge upstream
         id: merge
+        if: steps.fetch.outputs.status == 'behind'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -48,28 +62,28 @@ jobs:
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           upstream_sha=$(git rev-parse upstream/main)
           echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "status=uptodate" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           git checkout -B "$branch" main
-          if git merge upstream/main -m "merge: upstream main $(git rev-parse --short upstream/main)"; then
+          set +e
+          git merge --no-commit upstream/main
+          merge_rc=$?
+          set -e
+          if [ "$merge_rc" -gt 1 ]; then
+            echo "git merge failed ($merge_rc)"
+            exit "$merge_rc"
+          fi
+          if bash .github/upstream-sync/resolve.sh; then
+            git commit -m "merge: upstream main $(git rev-parse --short upstream/main)"
             echo "status=clean" >> "$GITHUB_OUTPUT"
           else
             {
               echo "files<<EOF"
-              git diff --name-only --diff-filter=U
+              git diff --name-only --diff-filter=U || true
               echo "EOF"
             } >> "$GITHUB_OUTPUT"
-            git merge --abort
+            git merge --abort || true
             git checkout -B "$branch" upstream/main
             echo "status=conflicts" >> "$GITHUB_OUTPUT"
           fi
-
-      - uses: oven-sh/setup-bun@v2
-        if: steps.merge.outputs.status == 'clean'
-        with:
-          bun-version: latest
 
       - name: Bump add-on version
         id: bump
@@ -106,7 +120,7 @@ jobs:
           bun test
 
       - name: Close a stale sync pull request
-        if: steps.merge.outputs.status == 'uptodate'
+        if: steps.fetch.outputs.status == 'uptodate'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

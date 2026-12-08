@@ -79,6 +79,7 @@ describe('buildDiscoverManifest', () => {
     // Always present capability blocks:
     expect(Object.keys(m.capabilities).sort()).toEqual([
       'calendar',
+      'groups',
       'huskelisten',
       'lektier',
       'messages',
@@ -210,5 +211,12 @@ describe('buildDiscoverManifest', () => {
     expect(hint).toContain('child.id for presence childIds');
     expect(hint).toContain('aula.calendar.events profileIds');
     expect(hint).not.toMatch(/userId[^.]*for[^.]*profileIds/);
+  });
+
+  test('whichSource separates the skoleskema timetable from the ugeplan/ugebrev text', async () => {
+    const m = await buildDiscoverManifest(fakeContext());
+    expect(m.usage.whichSource).toMatch(/skoleskema[^.]*aula\.calendar\.events/);
+    expect(m.usage.whichSource).toMatch(/ugeskema[^.]*check both/);
+    expect(m.capabilities.calendar?.summary).toContain('Not the teacher-written weekly letter');
   });
 });

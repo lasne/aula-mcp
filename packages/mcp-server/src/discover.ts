@@ -13,6 +13,7 @@
  */
 
 import type { AulaContext } from './aula-context.ts';
+import { sensitiveAllowed } from './sensitive-gate.ts';
 
 /** A single child the user can act on behalf of. */
 export interface DiscoveredChild {
@@ -63,12 +64,17 @@ export interface DiscoverManifest {
   /** True when AULA_MCP_WRITE=1 — write tools (aula.presence.set_template) are
    *  registered. Off by default; the server is read-only unless opted in. */
   writeEnabled: boolean;
+  /** True when AULA_MCP_SENSITIVE=1 — threads Aula marks sensitive are shown in
+   *  full. Off by default: they are listed as withheld, without content. */
+  sensitiveEnabled: boolean;
   /** Inline hints repeating server `instructions` so the agent has the
    *  workflow next to the data it just read. Cheaper to ground on this
    *  than to re-fetch context — keep tight. */
   usage: {
     cache: string;
     nameResolution: string;
+    /** Which capability answers which kind of question. */
+    whichSource: string;
     pickOne: string;
     timeWindows: string;
     language: string;
@@ -158,11 +164,14 @@ export async function buildDiscoverManifest(context: AulaContext): Promise<Disco
     detectedWidgets,
     rawRequestEnabled: process.env.AULA_MCP_RAW === '1',
     writeEnabled,
+    sensitiveEnabled: sensitiveAllowed(),
     usage: {
       cache:
         'Reuse this manifest for the rest of the session. Do not call aula.discover again unless a tool reports unknown children/widgets.',
       nameResolution:
         'Match kid names from the user prompt against children[].name (case-insensitive, partial). E.g. "luk" matches "Lukas". Use child.id for presence childIds and for aula.calendar.events profileIds. Use child.userId only for tools whose schema explicitly asks for a user/profile user ID.',
+      whichSource:
+        'Danish users mix these up: "skoleskema", "lektioner", "hvornår har de matematik" → aula.calendar.events (the timetable). "Ugeplan", "ugebrev", "hvad sker der i klassen denne uge" → the teacher-written text in ugeplan/ugebrev. If the wording could mean either (e.g. "ugeskema"), check both.',
       pickOne:
         'For ugeplan/ugebrev/opgaver/huskelisten, call only capabilities[area].tools[0] — that is the provider this user actually has. Skip alternates unless the first errors.',
       timeWindows:
@@ -178,6 +187,10 @@ export async function buildDiscoverManifest(context: AulaContext): Promise<Disco
  * Build the capabilities block, prefixing the per-school detected providers
  * to each tool list so the agent picks the actually-configured one first.
  */
+const SENSITIVE_NOTE =
+  'Threads Aula marks sensitive are withheld unless the server runs with ' +
+  'AULA_MCP_SENSITIVE=1; tell the user to read those in Aula.';
+
 function buildCapabilities(
   detectedWidgets: string[],
   writeEnabled: boolean,
@@ -245,32 +258,46 @@ function buildCapabilities(
     },
     calendar: {
       summary:
-        'School-schedule lessons (skoleskema). Pass `range: "this_week"` for the simplest call.',
+        'The lesson timetable (skoleskema) — subjects, times, rooms. Not the teacher-written weekly letter; that is ugeplan/ugebrev. Pass `range: "this_week"` for the simplest call.',
       tools: ['aula.calendar.events'],
     },
     messages: {
       summary: writeEnabled
-        ? 'Aula messaging threads, and marking a thread read. Sensitive threads ' +
-          'require MitID step-up.'
-        : 'Aula messaging threads. Sensitive threads require MitID step-up.',
+        ? 'Aula messaging threads, marking a thread read, and replying. ' + SENSITIVE_NOTE
+        : 'Aula messaging threads. ' + SENSITIVE_NOTE,
       tools: writeEnabled
-        ? ['aula.messages.list_threads', 'aula.messages.get_thread', 'aula.messages.mark_read']
+        ? [
+            'aula.messages.list_threads',
+            'aula.messages.get_thread',
+            'aula.messages.mark_read',
+            'aula.messages.reply',
+          ]
         : ['aula.messages.list_threads', 'aula.messages.get_thread'],
       ...(writeEnabled
         ? {
             notes:
               'aula.messages.mark_read is irreversible — Aula offers no way to set a ' +
-              'thread back to unread. Only call it for threads the user has actually seen.',
+              'thread back to unread. Only call it for threads the user has actually seen. ' +
+              'aula.messages.reply sends a real message that cannot be recalled: call it ' +
+              'without `send` to get a preview, show the user the exact text, and only ' +
+              'send with `send: true` after they approve.',
           }
         : {
             notes:
-              'aula.messages.mark_read (marking a thread read) is available only when ' +
-              'the server runs with AULA_MCP_WRITE=1.',
+              'aula.messages.mark_read (marking a thread read) and aula.messages.reply ' +
+              '(replying in a thread) are available only when the server runs with ' +
+              'AULA_MCP_WRITE=1.',
           }),
     },
     notifications: {
       summary: 'Unread items + activity badge counts for the active guardian.',
       tools: ['aula.notifications.list'],
+    },
+    groups: {
+      summary:
+        'Classes/groups the children belong to, and their member lists. Contact lists ' +
+        'hold other families’ data — only surface what the user asked for.',
+      tools: ['aula.groups.list', 'aula.contacts.list'],
     },
     posts: {
       summary:
