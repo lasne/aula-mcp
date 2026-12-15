@@ -13,7 +13,7 @@ This is the lasne fork of [Casperjuel/aula-mcp](https://github.com/Casperjuel/au
 - Separate add-on (`aula_mcp_lasne`), image cloned from this repository.
 - MitID session on `/data/aula-mcp`. Upstream stores tokens on the HA config share. A bundle at `/config/aula-mcp` is imported when `/data` has none.
 - Home Assistant's config directory is mounted at `/config`.
-- Write tools and `aula.raw_request` stay off.
+- Write tools and `aula.raw_request` stay off. fam replies with `POST /accounts/<id>/messages/reply` (see [FORK.md](../FORK.md)), not those tools.
 
 ## Install
 
@@ -133,6 +133,8 @@ places only:
 Write tools (`aula.presence.set_template`, `aula.presence.report_sick`,
 `aula.messages.mark_read`, `aula.messages.reply`) need `AULA_MCP_WRITE=1` and
 are **not available in the add-on** — it has no option to turn them on.
+fam sends a reply through `POST /accounts/<accountId>/messages/reply` on port
+7878. That route is not an MCP tool. The contract is in [FORK.md](../FORK.md).
 
 ## Verify
 
