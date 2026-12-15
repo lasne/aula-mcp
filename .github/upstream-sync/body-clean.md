@@ -10,6 +10,6 @@ Fork defaults the add-on tests still require:
 
 - slug `aula_mcp_lasne`, image cloned from `lasne/aula-mcp`
 - MitID tokens on `/data/aula-mcp` (`fork-persist.sh`, reapplied by `apply-fork.ts`)
-- `AULA_MCP_WRITE` and `AULA_MCP_RAW` unset
+- `AULA_MCP_WRITE` and `AULA_MCP_RAW` unset. fam replies only through `POST /accounts/:id/messages/reply`, not by exporting `AULA_MCP_WRITE`
 
 Files both sides edit are taken from upstream when they conflict, then `bun homeassistant-addon/apply-fork.ts` puts the fork behavior back. See `FORK.md`.

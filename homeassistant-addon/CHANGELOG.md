@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.9.0-lasne.3
+
+- fam can reply in an existing Aula thread as one parent. `POST /accounts/<id>/messages/reply` on port 7878, with `Authorization: Bearer <mcp_token>` and `{ "threadId", "text" }`, sends immediately as that login. If that parent is not logged in, the reply is refused.
+- No new add-on option. MCP write tools stay off, including `aula.messages.reply`, so Assist still cannot send. The call contract is in FORK.md.
+
 ## 1.9.0-lasne.2
 
 - Each parent can have their own MitID login. Tokens live in `/data/aula-mcp/accounts/<id>/` (still AES-256-GCM). A `tokens.json` left at `/data/aula-mcp/` is moved to `accounts/default` on startup, once, and is not copied back after logout.
